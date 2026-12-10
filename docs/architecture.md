@@ -11,6 +11,7 @@ src/
 ├── error.rs           one error type, stable exit-code mapping
 ├── input.rs           read, sniff, decode under limits, crop, allowed roots
 ├── report.rs          the serializable report: one shape, one version
+├── diff.rs            pixel, colour, grid, OCR and vision comparison
 ├── analysis/
 │   ├── mod.rs         the engine: stage timing, subsystem selection, assembly
 │   ├── colors.rs      sampling, quantization, palette, statistics, grid

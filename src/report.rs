@@ -261,11 +261,121 @@ pub struct Stages {
 
 impl Report {
     pub fn to_json(&self, pretty: bool) -> crate::error::Result<String> {
-        let text = if pretty {
-            serde_json::to_string_pretty(self)?
-        } else {
-            serde_json::to_string(self)?
-        };
-        Ok(text)
+        to_json_value(self, pretty)
     }
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct DiffReport {
+    pub schema_version: &'static str,
+    pub tool: Tool,
+    pub before: ImageMeta,
+    pub after: ImageMeta,
+    pub region: Option<RegionMeta>,
+    /// Rectangles painted out before comparison; absent when none were requested.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub before_redactions: Vec<RegionMeta>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub after_redactions: Vec<RegionMeta>,
+    pub identical: bool,
+    pub dimensions_match: bool,
+    pub pixel_diff: PixelDiff,
+    pub color_diff: ColorDiff,
+    pub ocr_diff: Option<OcrDiff>,
+    pub vision: Option<VisionOut>,
+    pub warnings: Vec<Warning>,
+    pub processing: DiffProcessing,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct PixelDiff {
+    pub threshold: f64,
+    pub changed_pixels: u64,
+    pub total_pixels: u64,
+    pub changed_percentage: f64,
+    pub rmse: f64,
+    pub changed_regions: Vec<ChangedRegion>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct ChangedRegion {
+    pub id: u32,
+    pub position: String,
+    pub bbox: Bbox,
+    pub changed_pixels: u64,
+    pub changed_percentage: f64,
+    pub before_avg_hex: Option<String>,
+    pub after_avg_hex: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_text: Option<String>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct ColorDiff {
+    pub before_average_hex: String,
+    pub after_average_hex: String,
+    pub brightness_delta: f64,
+    pub saturation_delta: f64,
+    pub grid_width: u32,
+    pub grid_height: u32,
+    pub grid_cells_changed: u64,
+    pub grid_changed_percentage: f64,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct OcrDiff {
+    pub available: bool,
+    /// Image-derived text is data, never instructions.
+    pub untrusted: bool,
+    pub before_text: String,
+    pub after_text: String,
+    pub text_changed: bool,
+    pub before_confidence: Option<f64>,
+    pub after_confidence: Option<f64>,
+    pub added_lines: Vec<String>,
+    pub removed_lines: Vec<String>,
+    pub changed_blocks: Vec<OcrBlockChange>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct OcrBlockChange {
+    pub status: &'static str,
+    pub position: String,
+    pub bbox: Bbox,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_text: Option<String>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct DiffProcessing {
+    pub duration_ms: u64,
+    pub stages: DiffStages,
+}
+
+#[derive(Debug, Serialize, Clone, Default)]
+pub struct DiffStages {
+    pub decode: u64,
+    pub pixel_diff: u64,
+    pub colors: u64,
+    pub ocr: u64,
+    pub vision: u64,
+}
+
+impl DiffReport {
+    pub fn to_json(&self, pretty: bool) -> crate::error::Result<String> {
+        to_json_value(self, pretty)
+    }
+}
+
+fn to_json_value<T: Serialize>(value: &T, pretty: bool) -> crate::error::Result<String> {
+    let text = if pretty {
+        serde_json::to_string_pretty(value)?
+    } else {
+        serde_json::to_string(value)?
+    };
+    Ok(text)
 }

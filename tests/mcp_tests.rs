@@ -144,6 +144,7 @@ fn tools_are_discoverable_with_schemas() {
         .filter_map(|tool| tool["name"].as_str())
         .collect();
     assert!(names.contains(&"analyze_image"), "got {names:?}");
+    assert!(names.contains(&"compare_images"), "got {names:?}");
     assert!(names.contains(&"omma_capabilities"), "got {names:?}");
 
     let analyze = tools
@@ -476,5 +477,77 @@ fn inline_input_works_even_when_directories_are_restricted() {
         json!({ "image_base64": fixture_base64("solid.png") }),
     );
     assert_eq!(response["result"]["isError"], false, "{response}");
+    let _ = std::fs::remove_file(config);
+}
+
+#[test]
+fn compare_images_compares_paths_and_inline_images() {
+    let mut session = Session::start(&[]);
+    session.initialize();
+    let response = session.call(
+        2,
+        "compare_images",
+        json!({
+            "before_path": fixture("solid.png"),
+            "after_base64": fixture_base64("solid.png"),
+            "ocr": false
+        }),
+    );
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    let report = content_json(&response);
+    assert_eq!(report["schema_version"], "1.0");
+    assert_eq!(report["identical"], true);
+    assert_eq!(report["pixel_diff"]["changed_pixels"], 0);
+    assert_eq!(
+        report, response["result"]["structuredContent"],
+        "text and structuredContent must agree"
+    );
+}
+
+#[test]
+fn compare_images_rejects_stdin_and_missing_sources() {
+    let mut session = Session::start(&[]);
+    session.initialize();
+
+    let missing = session.call(
+        2,
+        "compare_images",
+        json!({ "before_path": fixture("solid.png") }),
+    );
+    assert_eq!(missing["result"]["isError"], true, "{missing}");
+
+    let stdin = session.call(
+        3,
+        "compare_images",
+        json!({
+            "before_path": "-",
+            "after_path": fixture("solid.png")
+        }),
+    );
+    assert_eq!(stdin["result"]["isError"], true, "{stdin}");
+}
+
+#[test]
+fn compare_images_enforces_allowed_directories() {
+    let allowed = temp_path("mcp-diff-allowed");
+    std::fs::create_dir_all(&allowed).expect("mkdir");
+    let config = write_config(&format!(
+        "[mcp]\nallowed_directories = [{}]\n",
+        serde_json::to_string(&allowed.to_string_lossy().into_owned()).unwrap()
+    ));
+
+    let mut session = Session::start(&["--config", &config]);
+    session.initialize();
+    let response = session.call(
+        2,
+        "compare_images",
+        json!({
+            "before_path": fixture("solid.png"),
+            "after_path": fixture("solid.png")
+        }),
+    );
+    assert_eq!(response["result"]["isError"], true, "{response}");
+
+    let _ = std::fs::remove_dir_all(allowed);
     let _ = std::fs::remove_file(config);
 }

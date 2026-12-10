@@ -8,8 +8,10 @@ use std::time::Instant;
 
 use crate::config::Config;
 use crate::error::{Error, Result};
-use crate::input;
-use crate::report::{ImageMeta, Processing, Report, SCHEMA_VERSION, Stages, Tool, Warning};
+use crate::input::{self, Decoded};
+use crate::report::{
+    ImageMeta, Processing, RegionMeta, Report, SCHEMA_VERSION, Stages, Tool, Warning,
+};
 use crate::vision;
 
 #[derive(Debug, Clone)]
@@ -71,19 +73,29 @@ pub fn run_inline(bytes: Vec<u8>, config: &Config, options: &Options) -> Result<
     run_bytes("inline", bytes, size, config, options)
 }
 
-fn run_bytes(
+pub(crate) struct PreparedInput {
+    pub decoded: Decoded,
+    pub meta: ImageMeta,
+    pub redactions: Vec<RegionMeta>,
+    pub warnings: Vec<Warning>,
+    pub decode_ms: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_bytes(
     source: &str,
     bytes: Vec<u8>,
     file_size: u64,
     config: &Config,
-    options: &Options,
-) -> Result<Report> {
-    let started = Instant::now();
+    declared_mime: Option<&str>,
+    region: Option<&str>,
+    redact: &[String],
+    redact_auto: bool,
+) -> Result<PreparedInput> {
     let mut warnings = Vec::new();
-
     let decode_started = Instant::now();
     let mut decoded = input::decode(source, bytes, file_size, config)?;
-    if let Some(declared) = &options.declared_mime {
+    if let Some(declared) = declared_mime {
         let detected = decoded.format_name();
         let claimed = declared
             .split('/')
@@ -106,7 +118,7 @@ fn run_bytes(
         }
     }
 
-    if let Some(spec) = &options.region {
+    if let Some(spec) = region {
         let (image, region) = input::crop(decoded.image, spec)?;
         decoded.image = image;
         decoded.region = Some(region);
@@ -114,9 +126,9 @@ fn run_bytes(
     // Auto-detection needs a local OCR pass first: the words it finds are what
     // gets matched. That pass is local, and the boxes it produces are painted
     // out before anything else reads the pixels.
-    let mut specs = options.redact.clone();
+    let mut specs = redact.to_vec();
     let mut auto_labels: Vec<&'static str> = Vec::new();
-    if options.redact_auto {
+    if redact_auto {
         let width = decoded.image.width();
         let height = decoded.image.height();
         let preview = crate::analysis::ocr::analyze(&decoded.image, config);
@@ -151,20 +163,15 @@ fn run_bytes(
     // The manual boxes come first, then the detected ones, in the order they
     // were appended, so the labels line up without tracking indexes.
     for (offset, label) in auto_labels.iter().enumerate() {
-        if let Some(entry) = redactions.get_mut(options.redact.len() + offset) {
+        if let Some(entry) = redactions.get_mut(redact.len() + offset) {
             entry.source = Some(label);
         }
     }
     let decode_ms = decode_started.elapsed().as_millis() as u64;
 
-    let mut stages = Stages {
-        decode: decode_ms,
-        ..Stages::default()
-    };
-
     let width = decoded.width();
     let height = decoded.height();
-    let image_meta = ImageMeta {
+    let meta = ImageMeta {
         filename: decoded.filename.clone(),
         format: decoded.format_name().to_string(),
         width: decoded.source_width,
@@ -179,6 +186,45 @@ fn run_bytes(
         animated: decoded.animated,
         analyzed_width: width,
         analyzed_height: height,
+    };
+
+    Ok(PreparedInput {
+        decoded,
+        meta,
+        redactions,
+        warnings,
+        decode_ms,
+    })
+}
+
+fn run_bytes(
+    source: &str,
+    bytes: Vec<u8>,
+    file_size: u64,
+    config: &Config,
+    options: &Options,
+) -> Result<Report> {
+    let started = Instant::now();
+    let PreparedInput {
+        decoded,
+        meta: image_meta,
+        redactions,
+        mut warnings,
+        decode_ms,
+    } = prepare_bytes(
+        source,
+        bytes,
+        file_size,
+        config,
+        options.declared_mime.as_deref(),
+        options.region.as_deref(),
+        &options.redact,
+        options.redact_auto,
+    )?;
+
+    let mut stages = Stages {
+        decode: decode_ms,
+        ..Stages::default()
     };
 
     let colors_out = if options.colors {

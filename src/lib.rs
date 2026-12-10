@@ -6,6 +6,7 @@ pub mod auto_redact;
 pub mod base64;
 pub mod cli;
 pub mod config;
+pub mod diff;
 pub mod doctor;
 pub mod error;
 pub mod input;

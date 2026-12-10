@@ -148,6 +148,7 @@ Both documented forms are the same analysis:
 ```console
 omma IMAGE                    # human-readable report
 omma analyze IMAGE            # explicit subcommand form
+omma diff BEFORE AFTER        # compare two images (pixels, colours, OCR, optional vision)
 ```
 
 | Option | Meaning |
@@ -243,12 +244,15 @@ Rules that hold across the schema:
 
 `omma mcp serve` speaks MCP over stdio; stdout carries protocol frames only.
 
-Two tools:
+Three tools:
 
 - **`analyze_image`** — one image source: `image_path` **or** `image_base64`
   (inline bytes, data URI accepted), plus `mime_type`, `ocr`, `colors`, `layout`,
   `vision`, `ask`, `language`, `max_colors`, `region`. Returns the same JSON,
   both as text content and as structured content.
+- **`compare_images`** — compare a `before` and `after` image (each via path **or**
+  base64), returning pixel delta, changed bounding boxes, colour/grid shifts,
+  OCR text diff, and optional side-by-side vision comparison.
 - **`omma_capabilities`** — backends, formats, limits, schema version.
 
 If your agent supports skills or instructions files, [skills/omma/SKILL.md](skills/omma/SKILL.md) tells it when to reach for this server and how to read the answer. Nothing in it is required — it is the judgement an agent otherwise has to guess.
@@ -403,7 +407,7 @@ Stated plainly, because they matter more than the feature list:
   it would change every palette and grid value, so it is documented rather than
   silently changed.
 - Not implemented: PDF pages, video frames, batch/multi-image runs, QR/barcodes,
-  table or chart detection, image comparison, extra OCR or vision providers.
+  table or chart detection, extra OCR or vision providers.
 - **Platforms**: Ubuntu x86_64, macOS arm64 and Windows x86_64 are tested
   natively on every push. Linux aarch64, macOS x86_64, Windows ARM and the BSDs
   are untested and unclaimed.

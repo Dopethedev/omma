@@ -5,11 +5,18 @@ pub mod text;
 
 use crate::config::OutputFormat;
 use crate::error::Result;
-use crate::report::Report;
+use crate::report::{DiffReport, Report};
 
 pub fn render(report: &Report, format: OutputFormat, pretty: bool) -> Result<String> {
     match format {
         OutputFormat::Json => json::render(report, pretty),
         OutputFormat::Text => Ok(text::render(report)),
+    }
+}
+
+pub fn render_diff(report: &DiffReport, format: OutputFormat, pretty: bool) -> Result<String> {
+    match format {
+        OutputFormat::Json => report.to_json(pretty),
+        OutputFormat::Text => Ok(text::render_diff(report)),
     }
 }

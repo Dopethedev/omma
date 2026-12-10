@@ -3,6 +3,7 @@
 ```
 omma [OPTIONS] [IMAGE]
 omma analyze [OPTIONS] [IMAGE]
+omma diff [OPTIONS] <BEFORE> <AFTER>
 omma doctor [--config FILE]
 omma mcp serve [--config FILE]
 ```
@@ -117,6 +118,22 @@ answer.
 
 A backend that fails as part of a *default* run is a warning and exit 0: the
 report is still valid and still contains everything else.
+
+## diff
+
+```console
+$ omma diff before.png after.png --json
+$ omma diff before.png after.png --diff-image changes.png
+$ omma diff before.png after.png --ask "Did the layout shift?"
+```
+
+Compares two images and reports:
+- `pixel_diff`: changed pixel count, percentage, RMSE, and clustered `changed_regions[]` with 9-cell positions, average before/after colours, and overlapping OCR text.
+- `color_diff`: average hex shift, brightness/saturation deltas, and 64×36 grid cell changes.
+- `ocr_diff`: line-level `added_lines`/`removed_lines` and block-level `added`/`removed`/`modified`/`moved` changes (when OCR is enabled and Tesseract is available).
+- `vision`: optional side-by-side comparison (`BEFORE` left, `AFTER` right) when `--ask` or `--vision` is given.
+
+Supports `--json`/`--format`/`--pretty`, `--output`, `--region`, `--redact`, `--redact-auto`, `--threshold FLOAT` (0.0–1.0, default `0.04`), `--diff-image FILE`, `--ocr`/`--no-ocr`, `--language`, `--ask`/`--vision`/`--model`, and `--config`. At most one of `BEFORE` or `AFTER` may be `-` (stdin).
 
 ## doctor
 

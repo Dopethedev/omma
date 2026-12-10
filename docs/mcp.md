@@ -59,6 +59,26 @@ text content and as `structuredContent`.
 
 Tool annotations: read-only, non-destructive, idempotent, closed-world.
 
+### `compare_images`
+
+Compares two images (`before` and `after`). Input schema (`additionalProperties: false`; supply exactly one of `before_path` or `before_base64`, and exactly one of `after_path` or `after_base64`):
+
+| Parameter | Type | Default | Meaning |
+|---|---|---|---|
+| `before_path` / `before_base64` | string | — | Baseline image path or base64/data URI (`-` refused) |
+| `after_path` / `after_base64` | string | — | Updated image path or base64/data URI (`-` refused) |
+| `before_mime_type` / `after_mime_type` | string | — | Optional declared media types; checked against bytes |
+| `ocr` | boolean | true | Run OCR text & block diffing |
+| `threshold` | number 0.0–1.0 | `0.04` | Normalized per-channel tolerance before a pixel counts as changed |
+| `vision` | boolean | false | Ask the configured vision model to compare side by side |
+| `ask` | string | — | Comparison question for the vision model; implies `vision` |
+| `language` | string | configured | OCR languages, `eng` or `eng+deu` |
+| `region` | string | — | `X,Y,W,H` crop applied to both images |
+| `redact` | array of strings | — | `X,Y,W,H` boxes painted out in both images before comparing |
+| `redact_auto` | boolean | false | Detect and hide card numbers, emails and phones locally in both images |
+
+Returns the diff JSON report described in [json-schema.md](json-schema.md), both as text content and as `structuredContent`. Annotations: read-only, non-destructive, idempotent, closed-world.
+
 ### `omma_capabilities`
 
 No parameters. Returns tool version, schema version, supported formats, whether

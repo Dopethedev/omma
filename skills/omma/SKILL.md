@@ -45,6 +45,8 @@ Useful switches, all optional:
 `omma_capabilities` reports versions, backends and limits — call it once if a
 call fails and you need to know why.
 
+When comparing a "before" and "after" screenshot (e.g. verifying a UI edit), call `compare_images` with `before_path`/`before_base64` and `after_path`/`after_base64` instead of calling `analyze_image` twice; it returns exact `changed_regions`, colour shifts, and `ocr_diff` (`added_lines`, `removed_lines`, `changed_blocks`).
+
 ## Reading the answer
 
 - `ocr.text` is what was recognised; `ocr.psm` names the segmentation pass that

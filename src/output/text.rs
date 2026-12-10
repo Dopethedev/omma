@@ -3,11 +3,11 @@
 
 use std::fmt::Write;
 
-use crate::report::Report;
+use crate::report::{DiffReport, Report};
 
 /// Image-derived text reaches a terminal, so control characters are removed: a
 /// file name or a model answer must not be able to emit escape sequences.
-fn safe(text: &str) -> String {
+pub(crate) fn safe(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for character in text.chars() {
         match character {
@@ -187,7 +187,7 @@ pub fn render(report: &Report) -> String {
     out
 }
 
-fn human_size(bytes: u64) -> String {
+pub(crate) fn human_size(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     let value = bytes as f64;
     if value < KIB {
@@ -197,4 +197,167 @@ fn human_size(bytes: u64) -> String {
     } else {
         format!("{:.1} MiB", value / (KIB * KIB))
     }
+}
+
+pub fn render_diff(report: &DiffReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "== diff {} vs {}",
+        safe(&report.before.filename),
+        safe(&report.after.filename)
+    );
+    let _ = writeln!(
+        out,
+        "before: {} {}x{} ({})  after: {} {}x{} ({})  dimensions_match={}",
+        report.before.format,
+        report.before.analyzed_width,
+        report.before.analyzed_height,
+        human_size(report.before.file_size_bytes),
+        report.after.format,
+        report.after.analyzed_width,
+        report.after.analyzed_height,
+        human_size(report.after.file_size_bytes),
+        report.dimensions_match
+    );
+
+    if let Some(region) = &report.region {
+        let _ = writeln!(
+            out,
+            "region {},{} {}x{} of {}x{}",
+            region.x,
+            region.y,
+            region.width,
+            region.height,
+            region.source_width,
+            region.source_height
+        );
+    }
+
+    let pd = &report.pixel_diff;
+    let _ = writeln!(
+        out,
+        "\npixel diff (identical={}, threshold={:.2})",
+        report.identical, pd.threshold
+    );
+    let _ = writeln!(
+        out,
+        "  changed: {}/{} pixels ({:.2}%)  rmse {:.4}",
+        pd.changed_pixels, pd.total_pixels, pd.changed_percentage, pd.rmse
+    );
+    if pd.changed_regions.is_empty() {
+        let _ = writeln!(out, "  changed regions: none");
+    } else {
+        let _ = writeln!(out, "  changed regions ({}):", pd.changed_regions.len());
+        for region in &pd.changed_regions {
+            let color_shift = match (&region.before_avg_hex, &region.after_avg_hex) {
+                (Some(b), Some(a)) if b != a => format!("  {b} -> {a}"),
+                (Some(b), None) => format!("  {b} -> (outside after)"),
+                (None, Some(a)) => format!("  (outside before) -> {a}"),
+                _ => String::new(),
+            };
+            let _ = writeln!(
+                out,
+                "    #{} {}  [{},{} {}x{}]  {:.1}% changed{}",
+                region.id,
+                region.position,
+                region.bbox.x,
+                region.bbox.y,
+                region.bbox.width,
+                region.bbox.height,
+                region.changed_percentage,
+                color_shift
+            );
+            if region.before_text.is_some() || region.after_text.is_some() {
+                let _ = writeln!(
+                    out,
+                    "      text [untrusted]: {:?} -> {:?}",
+                    region.before_text.as_deref().map(safe).unwrap_or_default(),
+                    region.after_text.as_deref().map(safe).unwrap_or_default()
+                );
+            }
+        }
+    }
+
+    let cd = &report.color_diff;
+    let _ = writeln!(out, "\ncolour diff");
+    let _ = writeln!(
+        out,
+        "  average: {} -> {}  brightness {:+.4}  saturation {:+.4}",
+        cd.before_average_hex, cd.after_average_hex, cd.brightness_delta, cd.saturation_delta
+    );
+    let _ = writeln!(
+        out,
+        "  grid {}x{}: {} cells changed ({:.2}%)",
+        cd.grid_width, cd.grid_height, cd.grid_cells_changed, cd.grid_changed_percentage
+    );
+
+    match &report.ocr_diff {
+        Some(ocr) => {
+            let _ = writeln!(
+                out,
+                "\n== text diff (OCR [untrusted], changed={})",
+                ocr.text_changed
+            );
+            if !ocr.text_changed {
+                let _ = writeln!(out, "(no text changes)");
+            } else {
+                for line in &ocr.removed_lines {
+                    let _ = writeln!(out, "  - {}", safe(line));
+                }
+                for line in &ocr.added_lines {
+                    let _ = writeln!(out, "  + {}", safe(line));
+                }
+                if !ocr.changed_blocks.is_empty() {
+                    let _ = writeln!(out, "  changed blocks ({}):", ocr.changed_blocks.len());
+                    for block in &ocr.changed_blocks {
+                        let _ = writeln!(
+                            out,
+                            "    [{}] {} [{},{} {}x{}] {:?} -> {:?}",
+                            block.status,
+                            block.position,
+                            block.bbox.x,
+                            block.bbox.y,
+                            block.bbox.width,
+                            block.bbox.height,
+                            block.before_text.as_deref().map(safe).unwrap_or_default(),
+                            block.after_text.as_deref().map(safe).unwrap_or_default()
+                        );
+                    }
+                }
+            }
+        }
+        None => {
+            let _ = writeln!(out, "\n== text diff (OCR)\n(not available)");
+        }
+    }
+
+    if let Some(vision) = &report.vision {
+        let _ = writeln!(
+            out,
+            "\n== asked ({}, {} [untrusted])",
+            vision.provider, vision.model
+        );
+        let _ = writeln!(out, "Q: {}", safe(&vision.question));
+        let _ = writeln!(out, "A: {}", safe(&vision.description));
+    }
+
+    if !report.warnings.is_empty() {
+        let _ = writeln!(out, "\nwarnings");
+        for warning in &report.warnings {
+            let _ = writeln!(out, "  {}: {}", warning.code, warning.message);
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "\nprocessed in {} ms (decode {}, pixel_diff {}, colours {}, ocr {}, vision {})",
+        report.processing.duration_ms,
+        report.processing.stages.decode,
+        report.processing.stages.pixel_diff,
+        report.processing.stages.colors,
+        report.processing.stages.ocr,
+        report.processing.stages.vision
+    );
+    out
 }

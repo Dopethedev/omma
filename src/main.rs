@@ -1,12 +1,14 @@
 //! Entry point: argument dispatch and the exit-code contract.
 
+use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
 
 use omma::analysis::{self, Options};
-use omma::cli::{AnalyzeArgs, Cli, Command, DoctorArgs, McpAction, ServeArgs};
+use omma::cli::{AnalyzeArgs, Cli, Command, DiffArgs, DoctorArgs, McpAction, ServeArgs};
 use omma::config::Config;
+use omma::diff::{self, DiffOptions};
 use omma::error::{Error, Result};
 
 fn main() -> ExitCode {
@@ -24,6 +26,7 @@ fn main() -> ExitCode {
 fn dispatch(cli: Cli) -> Result<i32> {
     match cli.command {
         Some(Command::Analyze(args)) => analyze(*args),
+        Some(Command::Diff(args)) => run_diff(*args),
         Some(Command::Doctor(args)) => doctor(args),
         Some(Command::Mcp { action }) => match action {
             McpAction::Serve(args) => serve(args),
@@ -77,21 +80,7 @@ fn analyze(args: AnalyzeArgs) -> Result<i32> {
 
     let report = analysis::run(&image, &config, &options)?;
     let rendered = omma::output::render(&report, format, args.pretty)?;
-
-    match &args.output {
-        Some(path) => {
-            std::fs::write(path, rendered.as_bytes()).map_err(|source| Error::Output {
-                path: path.clone(),
-                source,
-            })?
-        }
-        None => {
-            print!("{rendered}");
-            if !rendered.ends_with('\n') {
-                println!();
-            }
-        }
-    }
+    write_output(&rendered, args.output.as_deref())?;
 
     // Backend exit codes: the report is written first, so a caller always has
     // the data; the code says whether what was explicitly asked for happened.
@@ -102,6 +91,69 @@ fn analyze(args: AnalyzeArgs) -> Result<i32> {
         return Ok(3);
     }
     Ok(0)
+}
+
+fn run_diff(args: DiffArgs) -> Result<i32> {
+    if args.before == "-" && args.after == "-" {
+        return Err(Error::Usage(
+            "cannot read both before and after images from stdin (`-`)".to_string(),
+        ));
+    }
+    let (mut config, used) = Config::load(args.config.as_deref())?;
+    omma::init_logging(&config.logging.level);
+
+    if let Some(languages) = args.languages() {
+        config.ocr.languages = languages;
+    }
+    if let Some(model) = &args.model {
+        config.vision.model = model.clone();
+    }
+    let question = args.question();
+    if question.is_some() {
+        config.vision.enabled = true;
+    }
+    config.validate(used.as_deref())?;
+
+    let format = args.format(config.general.default_format)?;
+    let (ocr, explicit_ocr) = args.ocr_enabled(&config)?;
+    let options = DiffOptions {
+        ocr,
+        threshold: args.threshold,
+        ask: question,
+        region: args.region.clone(),
+        redact: args.redact.clone(),
+        redact_auto: args.redact_auto,
+        allowed_directories: config.mcp.allowed_directories.clone(),
+        diff_image: args.diff_image.clone(),
+    };
+
+    let report = diff::run_paths(&args.before, &args.after, &config, &options)?;
+    let rendered = omma::output::render_diff(&report, format, args.pretty)?;
+    write_output(&rendered, args.output.as_deref())?;
+
+    if options.ask.is_some() && report.vision.is_none() {
+        return Ok(3);
+    }
+    if explicit_ocr && report.ocr_diff.is_none() {
+        return Ok(3);
+    }
+    Ok(0)
+}
+
+fn write_output(rendered: &str, output: Option<&Path>) -> Result<()> {
+    match output {
+        Some(path) => std::fs::write(path, rendered.as_bytes()).map_err(|source| Error::Output {
+            path: path.to_path_buf(),
+            source,
+        }),
+        None => {
+            print!("{rendered}");
+            if !rendered.ends_with('\n') {
+                println!();
+            }
+            Ok(())
+        }
+    }
 }
 
 fn doctor(args: DoctorArgs) -> Result<i32> {

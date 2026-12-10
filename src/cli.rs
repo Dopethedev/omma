@@ -41,6 +41,8 @@ pub enum Command {
     /// Boxed: the analyse arguments grew past 200 bytes, and the enum is matched
     /// on every run while the extra indirection costs nothing.
     Analyze(Box<AnalyzeArgs>),
+    /// Compare two images and report pixel, colour, layout and OCR changes.
+    Diff(Box<DiffArgs>),
     /// Report versions, backends, configuration and limits.
     Doctor(DoctorArgs),
     /// Model Context Protocol server.
@@ -148,6 +150,112 @@ pub struct AnalyzeArgs {
     pub config: Option<PathBuf>,
 }
 
+#[derive(Debug, Args)]
+pub struct DiffArgs {
+    /// Baseline ("before") image file, or `-` to read from stdin.
+    #[arg(value_name = "BEFORE")]
+    pub before: String,
+
+    /// Updated ("after") image file, or `-` to read from stdin.
+    #[arg(value_name = "AFTER")]
+    pub after: String,
+
+    /// Emit JSON (alias for --format json).
+    #[arg(long)]
+    pub json: bool,
+
+    /// Output format: text or json.
+    #[arg(long, value_name = "FORMAT")]
+    pub format: Option<String>,
+
+    /// Pretty-print JSON.
+    #[arg(long)]
+    pub pretty: bool,
+
+    /// Compare only this crop: X,Y,W,H in source-image pixels.
+    #[arg(long, value_name = "X,Y,W,H")]
+    pub region: Option<String>,
+
+    /// Hide these rectangles in both images before comparing: X,Y,W,H, repeatable.
+    #[arg(long, value_name = "X,Y,W,H", action = clap::ArgAction::Append)]
+    pub redact: Vec<String>,
+
+    /// Detect and hide card numbers, email addresses and phone numbers in both images.
+    #[arg(long = "redact-auto")]
+    pub redact_auto: bool,
+
+    /// Normalized per-channel tolerance (0.0-1.0) before a pixel counts as changed.
+    #[arg(long, value_name = "FLOAT", default_value_t = crate::diff::DEFAULT_THRESHOLD)]
+    pub threshold: f64,
+
+    /// Write a highlighted visual diff PNG to this path.
+    #[arg(long = "diff-image", value_name = "FILE")]
+    pub diff_image: Option<PathBuf>,
+
+    /// Ask the configured vision model to compare the two images.
+    #[arg(long, value_name = "QUESTION")]
+    pub ask: Option<String>,
+
+    /// Run vision comparison with the default diff question.
+    #[arg(long)]
+    pub vision: bool,
+
+    /// Vision model name to use.
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+
+    /// OCR language(s), repeatable or comma separated (default: eng).
+    #[arg(long, value_name = "LANG", value_delimiter = ',')]
+    pub language: Vec<String>,
+
+    /// Disable OCR comparison.
+    #[arg(long)]
+    pub no_ocr: bool,
+
+    /// Require OCR comparison (exit 3 if OCR cannot run).
+    #[arg(long)]
+    pub ocr: bool,
+
+    /// Write the result to this file instead of stdout.
+    #[arg(long, value_name = "FILE")]
+    pub output: Option<PathBuf>,
+
+    /// Configuration file to use.
+    #[arg(long, value_name = "FILE")]
+    pub config: Option<PathBuf>,
+}
+
+pub const DEFAULT_DIFF_QUESTION: &str = "What changed between the BEFORE and AFTER images?";
+
+impl DiffArgs {
+    pub fn format(&self, default: OutputFormat) -> Result<OutputFormat> {
+        parse_format(self.json, self.format.as_deref(), default)
+    }
+
+    pub fn ocr_enabled(&self, config: &Config) -> Result<(bool, bool)> {
+        if self.no_ocr && self.ocr {
+            return Err(Error::Usage(
+                "--ocr and --no-ocr contradict each other".to_string(),
+            ));
+        }
+        if self.ocr {
+            Ok((true, true))
+        } else if self.no_ocr {
+            Ok((false, false))
+        } else {
+            Ok((config.ocr.enabled, false))
+        }
+    }
+
+    pub fn question(&self) -> Option<String> {
+        resolve_question(self.ask.as_deref(), self.vision, DEFAULT_DIFF_QUESTION)
+    }
+
+    pub fn languages(&self) -> Option<Vec<String>> {
+        parse_languages(&self.language)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Selection {
     pub ocr: bool,
@@ -159,21 +267,7 @@ pub struct Selection {
 
 impl AnalyzeArgs {
     pub fn format(&self, default: OutputFormat) -> Result<OutputFormat> {
-        let named = match &self.format {
-            Some(raw) => Some(OutputFormat::parse(raw).ok_or_else(|| {
-                Error::Usage(format!("unknown --format {raw:?}; expected text or json"))
-            })?),
-            None => None,
-        };
-        if self.json {
-            if named == Some(OutputFormat::Text) {
-                return Err(Error::Usage(
-                    "--json and --format text contradict each other".to_string(),
-                ));
-            }
-            return Ok(OutputFormat::Json);
-        }
-        Ok(named.unwrap_or(default))
+        parse_format(self.json, self.format.as_deref(), default)
     }
 
     pub fn selection(&self, config: &Config) -> Result<Selection> {
@@ -202,23 +296,49 @@ impl AnalyzeArgs {
 
     /// `None` means "do not run vision".
     pub fn question(&self) -> Option<String> {
-        if let Some(ask) = &self.ask {
-            return Some(ask.clone());
-        }
-        if self.vision {
-            return Some(DEFAULT_QUESTION.to_string());
-        }
-        None
+        resolve_question(self.ask.as_deref(), self.vision, DEFAULT_QUESTION)
     }
 
     pub fn languages(&self) -> Option<Vec<String>> {
-        if self.language.is_empty() {
-            return None;
-        }
-        let mut languages = Vec::new();
-        for raw in &self.language {
-            languages.extend(crate::config::split_languages(raw));
-        }
-        (!languages.is_empty()).then_some(languages)
+        parse_languages(&self.language)
     }
+}
+
+fn parse_format(json: bool, format: Option<&str>, default: OutputFormat) -> Result<OutputFormat> {
+    let named = match format {
+        Some(raw) => Some(OutputFormat::parse(raw).ok_or_else(|| {
+            Error::Usage(format!("unknown --format {raw:?}; expected text or json"))
+        })?),
+        None => None,
+    };
+    if json {
+        if named == Some(OutputFormat::Text) {
+            return Err(Error::Usage(
+                "--json and --format text contradict each other".to_string(),
+            ));
+        }
+        return Ok(OutputFormat::Json);
+    }
+    Ok(named.unwrap_or(default))
+}
+
+fn resolve_question(ask: Option<&str>, vision: bool, default: &str) -> Option<String> {
+    if let Some(ask) = ask {
+        return Some(ask.to_string());
+    }
+    if vision {
+        return Some(default.to_string());
+    }
+    None
+}
+
+fn parse_languages(raw_list: &[String]) -> Option<Vec<String>> {
+    if raw_list.is_empty() {
+        return None;
+    }
+    let mut languages = Vec::new();
+    for raw in raw_list {
+        languages.extend(crate::config::split_languages(raw));
+    }
+    (!languages.is_empty()).then_some(languages)
 }

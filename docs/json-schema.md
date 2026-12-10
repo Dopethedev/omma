@@ -148,3 +148,13 @@ black image: `colors_no_opaque_samples` says so and `colors.sample.samples` is 0
 ## `processing`
 
 `duration_ms` and `stages`: `decode`, `colors`, `ocr`, `layout`, `vision`.
+
+## Diff report (`omma diff` / `compare_images`)
+
+Uses the same `schema_version: "1.0"`, `tool`, `ImageMeta`, `RegionMeta`, `Bbox`, `VisionOut`, and `Warning` conventions:
+
+- Top-level keys: `schema_version`, `tool`, `before`, `after`, `region`, `before_redactions` (omitted when empty), `after_redactions` (omitted when empty), `identical`, `dimensions_match`, `pixel_diff`, `color_diff`, `ocr_diff`, `vision`, `warnings`, `processing`.
+- `pixel_diff`: `threshold`, `changed_pixels`, `total_pixels`, `changed_percentage`, `rmse`, and `changed_regions[]` (`id`, `position`, `bbox`, `changed_pixels`, `changed_percentage`, `before_avg_hex`, `after_avg_hex`, plus optional `before_text`/`after_text` when OCR ran).
+- `color_diff`: `before_average_hex`, `after_average_hex`, `brightness_delta`, `saturation_delta`, `grid_width`, `grid_height`, `grid_cells_changed`, `grid_changed_percentage`.
+- `ocr_diff`: `null` when disabled or unavailable, else `{ available, untrusted: true, before_text, after_text, text_changed, before_confidence, after_confidence, added_lines, removed_lines, changed_blocks }`. Each `changed_blocks[]` entry has `status` (`"added"`, `"removed"`, `"modified"`, or `"moved"`), `position`, `bbox`, `before_text`, and `after_text`.
+- `processing`: `duration_ms` and `stages`: `decode`, `pixel_diff`, `colors`, `ocr`, `vision`.
