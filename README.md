@@ -19,6 +19,14 @@ or hosted. One engine behind a CLI and an MCP server.
   <a href="LICENSE-MIT"><img alt="Licence" src="https://img.shields.io/badge/licence-MIT%20OR%20Apache--2.0-blue"></a>
 </p>
 
+<p align="center">
+  <a href="https://github.com/Dopethedev/omma/releases/download/v0.4.0/omma-showcase.mp4">
+    <img src="docs/assets/demo.webp" alt="OMMA animated demo — local OCR, WCAG contrast, secret redaction, visual UI diff, and MCP setup" width="820">
+  </a>
+  <br>
+  <sub>Click the preview to download the <a href="https://github.com/Dopethedev/omma/releases/download/v0.4.0/omma-showcase.mp4">full 1080p 60fps narrated demo (MP4)</a>.</sub>
+</p>
+
 ## Thirty seconds
 
 ```console
