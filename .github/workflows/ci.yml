@@ -69,8 +69,7 @@ jobs:
       matrix:
         include:
           - os: ubuntu-24.04    # Keep the release binary compatible with glibc 2.39.
-          - os: macos-latest      # arm64
-          - os: macos-15-intel   # x86_64
+          - os: macos-latest    # arm64 (also cross-compiles macos-x86_64 release binary)
           - os: windows-latest
 
     steps:
@@ -194,6 +193,17 @@ jobs:
             (cd dist && shasum -a 256 "$name" > "$name.sha256")
           fi
           cat "dist/$name.sha256"
+
+          # Cross-compile the Intel macOS binary on the fast arm64 runner
+          # (avoids Homebrew building tesseract from source on macos-15-intel).
+          if [ "$RUNNER_OS" = "macOS" ] && [ "$(uname -m)" = "arm64" ]; then
+            rustup target add x86_64-apple-darwin
+            cargo build --release --locked --target x86_64-apple-darwin
+            x64_name="omma-$version-macos-x86_64"
+            cp target/x86_64-apple-darwin/release/omma "dist/$x64_name"
+            (cd dist && shasum -a 256 "$x64_name" > "$x64_name.sha256")
+            cat "dist/$x64_name.sha256"
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
