@@ -55,16 +55,18 @@ pub struct Outcome {
 
 pub fn analyze(
     ocr: Option<&crate::report::Ocr>,
-    image_width: u32,
-    image_height: u32,
+    image: &image::DynamicImage,
     grid_included: bool,
     config: &Config,
 ) -> Outcome {
+    let image_width = image.width();
+    let image_height = image.height();
     let min_confidence = config.ocr.min_confidence;
     let mut regions = Vec::new();
     let mut skipped = 0usize;
 
     if let Some(ocr) = ocr {
+        let rgba = (!ocr.blocks.is_empty()).then(|| image.to_rgba8());
         for block in &ocr.blocks {
             if !is_text_region(&block.text, block.confidence, min_confidence) {
                 skipped += 1;
@@ -72,6 +74,9 @@ pub fn analyze(
             }
             let center_x = block.bbox.normalized.x + block.bbox.normalized.width / 2.0;
             let center_y = block.bbox.normalized.y + block.bbox.normalized.height / 2.0;
+            let contrast = rgba
+                .as_ref()
+                .and_then(|img| crate::analysis::contrast::measure(img, &block.bbox));
             regions.push(Region {
                 id: block.id,
                 kind: "text",
@@ -81,6 +86,7 @@ pub fn analyze(
                 confidence: block.confidence,
                 reading_order: regions.len() as u32,
                 block: block.id,
+                contrast,
             });
         }
     }

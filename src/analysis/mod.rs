@@ -1,21 +1,25 @@
 //! The engine: one analysis path shared by the CLI and the MCP server.
 
+pub mod annotate;
 pub mod colors;
+pub mod contrast;
 pub mod layout;
 pub mod ocr;
 pub mod perceptual;
 pub mod qr;
 pub mod spatial;
 
+use std::path::PathBuf;
 use std::time::Instant;
 
+use crate::analysis::annotate::AnnotateMode;
 use crate::config::{Config, Detail};
 use crate::error::{Error, Result};
 use crate::input::{self, Decoded};
 use crate::report::{
     ImageMeta, Processing, RegionMeta, Report, SCHEMA_VERSION, Stages, Tool, Warning,
 };
-use crate::vision;
+use crate::vision::{self, AskOptions, VisionMode};
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -27,6 +31,18 @@ pub struct Options {
     /// keeping `report.ocr` as `null`.
     pub layout_ocr: bool,
     pub ask: Option<String>,
+    /// Task-tuned prompt preset for the vision model (`general`, `document`, `ui`, `chart`, `table`).
+    pub vision_mode: VisionMode,
+    /// Optional JSON Schema object for structured vision extraction.
+    pub response_schema: Option<serde_json::Value>,
+    /// Optional Set-of-Mark visual grounding overlay (`grid`, `regions`, `both`).
+    pub annotate: Option<AnnotateMode>,
+    /// Optional PNG path to write the Set-of-Mark annotated image to.
+    pub save_annotated: Option<PathBuf>,
+    /// Optional 0-indexed animated frame to decode (GIF, WebP, APNG).
+    pub frame: Option<u32>,
+    /// Optional 1-indexed PDF page to render when the input is a PDF.
+    pub page: Option<u32>,
     pub region: Option<String>,
     /// Rectangles to paint out before any subsystem reads the pixels.
     pub redact: Vec<String>,
@@ -50,6 +66,12 @@ impl Default for Options {
             layout: true,
             layout_ocr: false,
             ask: None,
+            vision_mode: VisionMode::General,
+            response_schema: None,
+            annotate: None,
+            save_annotated: None,
+            frame: None,
+            page: None,
             region: None,
             redact: Vec::new(),
             redact_auto: false,
@@ -71,9 +93,19 @@ pub fn run(source: &str, config: &Config, options: &Options) -> Result<Report> {
     run_bytes(source, bytes, file_size, config, options)
 }
 
-/// Analyze bytes the caller already holds (MCP `image_base64`): no path is read,
-/// so the filesystem policy does not apply and cannot be bypassed here.
+/// Analyze bytes the caller already holds (MCP `image_base64` or clipboard):
+/// no path is read, so the filesystem policy does not apply and cannot be bypassed here.
 pub fn run_inline(bytes: Vec<u8>, config: &Config, options: &Options) -> Result<Report> {
+    run_inline_named("inline", bytes, config, options)
+}
+
+/// Analyze in-memory bytes under a specific display label (e.g. `"clipboard"`).
+pub fn run_inline_named(
+    label: &str,
+    bytes: Vec<u8>,
+    config: &Config,
+    options: &Options,
+) -> Result<Report> {
     let size = bytes.len() as u64;
     let limit = config.max_file_size_bytes();
     if size == 0 {
@@ -82,7 +114,34 @@ pub fn run_inline(bytes: Vec<u8>, config: &Config, options: &Options) -> Result<
     if size > limit {
         return Err(crate::error::Error::TooLarge { size, limit });
     }
-    run_bytes("inline", bytes, size, config, options)
+    run_bytes(label, bytes, size, config, options)
+}
+
+/// Result of a potentially cached analysis run.
+pub enum CachedOrFresh {
+    Fresh(Box<Report>),
+    Cached(crate::cache::CachedOutput),
+}
+
+/// Run analysis on raw bytes with opt-in SHA-256 disk caching when eligible.
+pub fn run_bytes_cached(
+    label: &str,
+    bytes: Vec<u8>,
+    file_size: u64,
+    config: &Config,
+    options: &Options,
+) -> Result<CachedOrFresh> {
+    if let Some(dir) = crate::cache::active_dir(config, options) {
+        let key = crate::cache::compute_key(&bytes, config, options, label);
+        if let Some(hit) = crate::cache::load(&dir, &key) {
+            return Ok(CachedOrFresh::Cached(hit));
+        }
+        let report = run_bytes(label, bytes, file_size, config, options)?;
+        crate::cache::store(&dir, &key, &report, config.cache.max_entries);
+        return Ok(CachedOrFresh::Fresh(Box::new(report)));
+    }
+    let report = run_bytes(label, bytes, file_size, config, options)?;
+    Ok(CachedOrFresh::Fresh(Box::new(report)))
 }
 
 pub(crate) struct PreparedInput {
@@ -106,10 +165,31 @@ pub(crate) fn prepare_bytes(
     region: Option<&str>,
     redact: &[String],
     redact_auto: bool,
+    frame: Option<u32>,
+    page: Option<u32>,
 ) -> Result<PreparedInput> {
     let mut warnings = Vec::new();
     let decode_started = Instant::now();
-    let mut decoded = input::decode(source, bytes, file_size, config)?;
+    let mut decoded = if crate::pdf::is_pdf(&bytes) {
+        let page_num = page.unwrap_or(1);
+        let png = crate::pdf::render_page(
+            &bytes,
+            page_num,
+            config.pdf.dpi,
+            config.pdf.timeout_seconds,
+            config.max_file_size_bytes(),
+        )?;
+        let mut dec = input::decode_frame(source, png, file_size, config, None)?;
+        dec.page = Some(page_num);
+        dec
+    } else {
+        if page.is_some() {
+            return Err(Error::Usage(
+                "--pages / page is only supported for PDF documents".to_string(),
+            ));
+        }
+        input::decode_frame(source, bytes, file_size, config, frame)?
+    };
     if let Some(declared) = declared_mime {
         let detected = decoded.format_name();
         let claimed = declared
@@ -235,6 +315,9 @@ pub(crate) fn prepare_bytes(
         analyzed_height: height,
         phash: perceptual::dhash(&decoded.image),
         orientation: decoded.orientation,
+        frame: decoded.frame,
+        frame_count: decoded.frame_count,
+        page: decoded.page,
     };
 
     Ok(PreparedInput {
@@ -271,6 +354,8 @@ fn run_bytes(
         options.region.as_deref(),
         &options.redact,
         options.redact_auto,
+        options.frame,
+        options.page,
     )?;
 
     let mut stages = Stages {
@@ -305,8 +390,7 @@ fn run_bytes(
         let started = Instant::now();
         let outcome = layout::analyze(
             ocr_for_layout.as_ref(),
-            decoded.width(),
-            decoded.height(),
+            &decoded.image,
             options.colors,
             config,
         );
@@ -328,14 +412,51 @@ fn run_bytes(
     let ocr_out = if options.ocr { ocr_for_layout } else { None };
     let qr_codes = qr::detect(&decoded.image);
 
+    // Optional Set-of-Mark visual grounding overlay (drawn on a copy only;
+    // measured OCR/colours/QR/contrast always read the clean image above).
+    let effective_annotate = options
+        .annotate
+        .or_else(|| options.save_annotated.as_ref().map(|_| AnnotateMode::Both));
+    let annotated_image = effective_annotate.map(|mode| {
+        let regions = layout_out
+            .as_ref()
+            .map(|l| l.regions.as_slice())
+            .unwrap_or(&[]);
+        annotate::render(&decoded.image, regions, mode)
+    });
+    if let (Some(path), Some(annotated)) = (&options.save_annotated, &annotated_image) {
+        let png = input::encode_png(annotated).map_err(|msg| Error::Output {
+            path: path.clone(),
+            source: std::io::Error::other(msg),
+        })?;
+        std::fs::write(path, png).map_err(|source| Error::Output {
+            path: path.clone(),
+            source,
+        })?;
+    }
+
     let vision_out = match &options.ask {
         Some(question) => {
             let started = Instant::now();
-            let result = vision::ask(&decoded.image, question, &config.vision);
+            let region_count = layout_out.as_ref().map_or(0, |l| l.regions.len());
+            let annotate_note = effective_annotate.map(|m| annotate::prompt_hint(m, region_count));
+            let ask_opts = AskOptions {
+                mode: options.vision_mode,
+                response_schema: options.response_schema.as_ref(),
+                extra_system_note: annotate_note.as_deref(),
+            };
+            let target_img = annotated_image.as_ref().unwrap_or(&decoded.image);
+            let result = vision::ask_with_options(target_img, question, &config.vision, &ask_opts);
             stages.vision = started.elapsed().as_millis() as u64;
             match result {
                 Ok(mut out) => {
                     out.duration_ms = started.elapsed().as_millis() as u64;
+                    if options.response_schema.is_some() && out.structured.is_none() {
+                        warnings.push(Warning {
+                            code: "vision_schema_parse_failed",
+                            message: "vision model response could not be parsed as JSON matching the requested schema".to_string(),
+                        });
+                    }
                     Some(out)
                 }
                 Err(err) => {

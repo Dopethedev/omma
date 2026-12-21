@@ -7,20 +7,29 @@
 use std::io::Read;
 use std::path::Path;
 
-use image::{DynamicImage, ImageFormat, ImageReader};
+use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::report::RegionMeta;
 
+/// Upper bound on animation frames scanned for `--frame N` to avoid CPU DoS.
+const MAX_ANIMATION_FRAMES: u32 = 2_000;
+
 pub struct Decoded {
     pub filename: String,
     pub format: ImageFormat,
     pub file_size: u64,
-    /// Frame count is only readable for GIF; `None` means not detectable.
+    /// Frame count is readable for GIF, animated WebP, and APNG; `None` when not detectable.
     pub animated: Option<bool>,
     /// EXIF orientation applied during decode (2..=8), if any.
     pub orientation: Option<u16>,
+    /// 0-indexed frame decoded when frame selection was requested.
+    pub frame: Option<u32>,
+    /// Total frames counted when frame selection ran.
+    pub frame_count: Option<u32>,
+    /// 1-indexed PDF page number when rasterized from a PDF document.
+    pub page: Option<u32>,
     pub source_width: u32,
     pub source_height: u32,
     pub region: Option<RegionMeta>,
@@ -144,6 +153,17 @@ fn map_open_error(path: &Path, err: std::io::Error) -> Error {
 
 /// Decode bytes with the configured limits applied during decoding.
 pub fn decode(source: &str, bytes: Vec<u8>, file_size: u64, config: &Config) -> Result<Decoded> {
+    decode_frame(source, bytes, file_size, config, None)
+}
+
+/// Decode bytes with optional 0-indexed animated frame selection (GIF, WebP, APNG).
+pub fn decode_frame(
+    source: &str,
+    bytes: Vec<u8>,
+    file_size: u64,
+    config: &Config,
+    frame_index: Option<u32>,
+) -> Result<Decoded> {
     if is_markup(&bytes) {
         return Err(Error::UnsupportedFormat(
             "svg or other XML markup is not supported".to_string(),
@@ -162,10 +182,16 @@ pub fn decode(source: &str, bytes: Vec<u8>, file_size: u64, config: &Config) -> 
         .format()
         .ok_or_else(|| Error::UnsupportedFormat("unrecognized image content".to_string()))?;
 
-    reader.limits(limits);
-    let raw_image = reader
-        .decode()
-        .map_err(|err| map_decode_error(err, config, &bytes))?;
+    let (raw_image, frame, frame_count, anim_from_decoder) = if let Some(target) = frame_index {
+        let f = decode_selected_frame(&bytes, format, target, limits, config)?;
+        (f.image, f.frame, f.frame_count, f.animated)
+    } else {
+        reader.limits(limits);
+        let raw_image = reader
+            .decode()
+            .map_err(|err| map_decode_error(err, config, &bytes))?;
+        (raw_image, None, None, None)
+    };
 
     let detected_orientation = crate::exif::detect_orientation(&bytes, format);
     let (image, orientation) = crate::exif::apply_orientation(raw_image, detected_orientation);
@@ -184,11 +210,13 @@ pub fn decode(source: &str, bytes: Vec<u8>, file_size: u64, config: &Config) -> 
         });
     }
 
-    let animated = if format == ImageFormat::Gif {
-        gif_is_animated(&bytes)
-    } else {
-        None
-    };
+    let animated = anim_from_decoder.or_else(|| {
+        if format == ImageFormat::Gif {
+            gif_is_animated(&bytes)
+        } else {
+            None
+        }
+    });
 
     Ok(Decoded {
         filename: filename_of(source),
@@ -196,11 +224,132 @@ pub fn decode(source: &str, bytes: Vec<u8>, file_size: u64, config: &Config) -> 
         file_size,
         animated,
         orientation,
+        frame,
+        frame_count,
+        page: None,
         source_width: width,
         source_height: height,
         region: None,
         image,
     })
+}
+
+struct SelectedFrame {
+    image: DynamicImage,
+    frame: Option<u32>,
+    frame_count: Option<u32>,
+    animated: Option<bool>,
+}
+
+fn decode_selected_frame(
+    bytes: &[u8],
+    format: ImageFormat,
+    target: u32,
+    limits: image::Limits,
+    config: &Config,
+) -> Result<SelectedFrame> {
+    if target >= MAX_ANIMATION_FRAMES {
+        return Err(Error::Usage(format!(
+            "frame index {target} exceeds the maximum supported frame index ({})",
+            MAX_ANIMATION_FRAMES - 1
+        )));
+    }
+    match format {
+        ImageFormat::Gif => {
+            let mut decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes))
+                .map_err(|err| map_decode_error(err, config, bytes))?;
+            decoder
+                .set_limits(limits)
+                .map_err(|err| map_decode_error(err, config, bytes))?;
+            extract_from_frames(decoder.into_frames(), target, config, bytes)
+        }
+        ImageFormat::WebP => {
+            let mut decoder = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(bytes))
+                .map_err(|err| map_decode_error(err, config, bytes))?;
+            decoder
+                .set_limits(limits.clone())
+                .map_err(|err| map_decode_error(err, config, bytes))?;
+            if decoder.has_animation() {
+                extract_from_frames(decoder.into_frames(), target, config, bytes)
+            } else {
+                decode_single_frame_fallback(bytes, target, limits, config)
+            }
+        }
+        ImageFormat::Png => {
+            let mut decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(bytes))
+                .map_err(|err| map_decode_error(err, config, bytes))?;
+            decoder
+                .set_limits(limits.clone())
+                .map_err(|err| map_decode_error(err, config, bytes))?;
+            if decoder.is_apng().unwrap_or(false) {
+                let apng = decoder
+                    .apng()
+                    .map_err(|err| map_decode_error(err, config, bytes))?;
+                extract_from_frames(apng.into_frames(), target, config, bytes)
+            } else {
+                decode_single_frame_fallback(bytes, target, limits, config)
+            }
+        }
+        _ => decode_single_frame_fallback(bytes, target, limits, config),
+    }
+}
+
+fn decode_single_frame_fallback(
+    bytes: &[u8],
+    target: u32,
+    limits: image::Limits,
+    config: &Config,
+) -> Result<SelectedFrame> {
+    if target > 0 {
+        return Err(Error::Usage(format!(
+            "frame {target} requested, but this image is not animated (only frame 0 exists)"
+        )));
+    }
+    let mut reader = ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|err| Error::Decode(err.to_string()))?;
+    reader.limits(limits);
+    let img = reader
+        .decode()
+        .map_err(|err| map_decode_error(err, config, bytes))?;
+    Ok(SelectedFrame {
+        image: img,
+        frame: Some(0),
+        frame_count: Some(1),
+        animated: Some(false),
+    })
+}
+
+fn extract_from_frames<'a>(
+    frames: image::Frames<'a>,
+    target: u32,
+    config: &Config,
+    bytes: &[u8],
+) -> Result<SelectedFrame> {
+    let mut selected: Option<DynamicImage> = None;
+    let mut count = 0u32;
+    for frame in frames {
+        let frame = frame.map_err(|err| map_decode_error(err, config, bytes))?;
+        if count == target {
+            selected = Some(DynamicImage::ImageRgba8(frame.into_buffer()));
+        }
+        count += 1;
+        if count >= MAX_ANIMATION_FRAMES {
+            break;
+        }
+    }
+    match selected {
+        Some(img) => Ok(SelectedFrame {
+            image: img,
+            frame: Some(target),
+            frame_count: Some(count),
+            animated: Some(count > 1),
+        }),
+        None => Err(Error::Usage(format!(
+            "frame {target} out of range; image has {count} frame(s) (0..{})",
+            count.saturating_sub(1)
+        ))),
+    }
 }
 
 fn map_decode_error(err: image::ImageError, config: &Config, bytes: &[u8]) -> Error {

@@ -1,6 +1,8 @@
 # MCP
 
-`omma mcp serve` runs OMMA as a Model Context Protocol server over **stdio**.
+`omma mcp serve` runs OMMA as a Model Context Protocol server over **stdio**
+(default) or **Streamable HTTP** (`--http 127.0.0.1:8787`, serving `POST /mcp`,
+`DELETE /mcp`, and `GET /health` with loopback `Origin` validation).
 stdout carries protocol frames only; all logging goes to stderr.
 
 ## Client configuration
@@ -54,11 +56,21 @@ Input schema (`additionalProperties: false`; supply exactly one of `image_path` 
 | `redact` | array of strings | — | `X,Y,W,H` boxes painted out before analysis |
 | `redact_auto` | boolean | false | Use local OCR to detect and hide card numbers, email addresses, phone numbers, SSNs and API secrets. Returns a tool error before any vision request if OCR cannot complete |
 | `detail` | string | configured (`full`) | `full`, `standard` (RLE grid, omits word boxes), or `summary` (compact agent view with `spatial_text` and `tables`) |
+| `mode` | string | `general` | Vision prompt preset: `general`, `document`, `ui`, `chart`, or `table` |
+| `response_schema` | object | — | JSON Schema object for structured vision extraction (implies `vision`; parsed JSON in `vision.structured`) |
+| `annotate` | string | — | Overlay Set-of-Mark visual grounding (`grid`, `regions`, or `both`) on the vision copy |
+| `frame` | integer >= 0 | — | 0-indexed frame to decode from an animated GIF, WebP, or APNG |
+| `page` | integer >= 1 | — | 1-indexed PDF page to rasterize via `pdftoppm` (default 1 for PDFs) |
 
 Returns the full report described in [json-schema.md](json-schema.md), both as
-text content and as `structuredContent`.
+text content and as `structuredContent`. Supports MCP `notifications/progress`
+when `_meta.progressToken` is supplied.
 
-Tool annotations: read-only, non-destructive, idempotent, closed-world.
+Tool annotations: read-only, non-destructive, idempotent; `openWorldHint` reflects `vision.allow_remote`.
+
+### `analyze_images`
+
+Batch-analyze 1–32 local or inline images (or PDF pages) in a single call. Accepts `images: [{ image_path | image_base64, mime_type?, region?, frame?, page? }]` plus shared `ocr`, `colors`, `layout`, `language`, `redact_auto`, and `detail` (default `summary`). Emits per-item progress notifications when `_meta.progressToken` is set and returns a `BatchReport` (`summary` + `items[]`).
 
 ### `compare_images`
 
@@ -84,10 +96,21 @@ Returns the diff JSON report described in [json-schema.md](json-schema.md), both
 ### `omma_capabilities`
 
 No parameters. Returns tool version, schema version, supported formats, whether
-OCR is available and which languages are installed, colour/grid settings, layout
-state, vision configuration (endpoint and model, never the key), resource limits
-and the MCP filesystem policy. Call it before `analyze_image` when an agent needs
-to know what this machine can actually do.
+OCR and PDF rendering (`pdftoppm`) are available, installed OCR languages,
+extractors (including WCAG contrast, Set-of-Mark, animated frames, vision modes,
+structured schema), colour/grid settings, layout state, vision configuration
+(endpoint and model, never the key), resource limits and the MCP filesystem
+policy. Call it before `analyze_image` when an agent needs to know what this
+machine can actually do.
+
+## Resources & Prompts
+
+- **Resource:** `omma://capabilities` (`application/json`) — exposes the same capability snapshot via `resources/list` and `resources/read`.
+- **Prompt templates** (`prompts/list`, `prompts/get`):
+  - `debug_error_screenshot` (`image_path`, optional `context`)
+  - `review_ui_diff` (`before_path`, `after_path`, optional `focus`)
+  - `extract_chart_data` (`image_path`)
+  - `audit_accessibility_contrast` (`image_path`)
 
 ## Errors
 

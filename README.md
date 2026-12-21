@@ -76,19 +76,31 @@ What it extracts:
   saturation, and a **spatial colour grid** (64×36 hex cells by default, or
   compact RLE rows under `--detail standard`) that describes structure even when
   the image contains no text at all.
-- **Layout** — text regions from Tesseract's own bounding boxes, each with a
-  nine-cell position label, its confidence and reading order, plus a **2D
-  spatial text canvas** (`layout.spatial_text`) and deterministic **table
-  reconstruction** (`layout.tables` with Markdown pipe tables). A block must
-  look like text (two or more alphanumeric characters, confidence at or above the
-  threshold) before it becomes a region, so photographs do not produce dozens of
-  one-character "regions". No objects, buttons or icons are ever invented.
+- **Layout & Accessibility** — text regions from Tesseract's own bounding boxes,
+  each with a nine-cell position label, confidence, reading order, and measured
+  **WCAG 2.1 colour contrast** (`ratio`, foreground/background hex, AA/AAA flags),
+  plus a **2D spatial text canvas** (`layout.spatial_text`) and deterministic
+  **table reconstruction** (`layout.tables` with Markdown pipe tables). A block
+  must look like text (two or more alphanumeric characters, confidence at or
+  above the threshold) before it becomes a region, so photographs do not produce
+  dozens of one-character "regions". No objects, buttons or icons are ever invented.
 - **QR codes** — pure-Rust QR code decoding (`qr_codes[]`, always marked
   `untrusted: true`) with bounding boxes.
+- **Inputs & Batch** — local files, stdin (`-`), OS clipboard (`--clipboard`),
+  animated GIF/WebP/APNG frame selection (`--frame N`), PDF pages (`--pages 1-5`
+  via `pdftoppm`), multi-image batch mode (`omma *.png` / MCP `analyze_images`),
+  and an opt-in local SHA-256 disk cache (`--cache`).
 - **Vision** — one question sent to an OpenAI-compatible server and answered as
-  text: a local one (Ollama's `/v1`, llama.cpp, LM Studio, vLLM) or a hosted one
-  (GLM-5.3-Flash through W&B Inference or Z.AI). Descriptions are marked
-  `untrusted`, and the image is downscaled to a configured ceiling before upload.
+  text or structured JSON (`--schema FILE` / `response_schema`), with task-tuned
+  prompt presets (`--mode document|ui|chart|table`) and optional **Set-of-Mark**
+  visual grounding overlays (`--annotate grid|regions|both`). Works with local
+  servers (Ollama `/v1`, llama.cpp, LM Studio, vLLM) or hosted endpoints.
+  Descriptions are marked `untrusted`, and the image is downscaled to a
+  configured ceiling before upload.
+- **MCP Server** — stdio and Streamable HTTP (`omma mcp serve --http 127.0.0.1:8787`),
+  exposing `analyze_image`, `analyze_images`, `compare_images`, `omma_capabilities`,
+  resource `omma://capabilities`, 4 built-in prompt templates, and live
+  `notifications/progress` updates.
 
 Everything except the vision call works offline, and no image leaves the machine
 unless a remote endpoint was configured explicitly.

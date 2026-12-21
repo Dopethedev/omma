@@ -100,6 +100,11 @@ Every section and key is optional.
 | `OMMA_VISION_DIFF_MODE` | `vision.diff_mode` (`side-by-side` or `separate`) |
 | `OMMA_VISION_API_KEY` | `vision.api_key` |
 | `OMMA_VISION_ALLOW_REMOTE` | `vision.allow_remote` |
+| `OMMA_PDF_DPI` | `pdf.dpi` (36–600, default 150) |
+| `OMMA_PDF_MAX_PAGES` | `pdf.max_pages` (1–200, default 20) |
+| `OMMA_CACHE` | `cache.enabled` |
+| `OMMA_CACHE_DIR` | `cache.dir` |
+| `OMMA_CACHE_MAX_ENTRIES` | `cache.max_entries` (default 256) |
 | `OMMA_LOG_LEVEL` | `logging.level` |
 
 Booleans accept `1/0`, `true/false`, `yes/no`, `on/off`.

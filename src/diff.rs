@@ -304,6 +304,8 @@ fn load_and_prepare(
         options.region.as_deref(),
         &options.redact,
         options.redact_auto,
+        None,
+        None,
     )
 }
 

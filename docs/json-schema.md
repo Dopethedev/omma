@@ -104,9 +104,9 @@ for images without text; the same document's `layout` object points at it.
 `top-center`, `top-right`, `middle-left`, `center`, `middle-right`,
 `bottom-left`, `bottom-center`, `bottom-right`), `bbox`, `content`,
 `confidence` (mean of the block's words), `reading_order` (0-based, ascending),
-`block`.
+`block`, and optional `contrast` (`{ ratio, foreground_hex, background_hex, aa_normal, aa_large, aaa_normal, aaa_large }` measured via WCAG 2.1 relative luminance).
 Plus `grid`: `{ width, height, included }` — the grid itself lives at the top
-level so it is stored once.
+level so it is stored once — plus optional `spatial_text` (2D monospace layout canvas) and `tables[]` (`headers`, `rows`, `markdown`, `bbox`).
 
 A region is an interpretation, so a block must qualify to become one: at least
 two alphanumeric characters and confidence at or above `ocr.min_confidence`.
@@ -124,10 +124,13 @@ was disabled.
 `sent_width`, `sent_height`, `downscaled`, `request_bytes`. No API key is ever
 included.
 
-Two optional fields appear only when the provider reports them:
-`finish_reason` (`stop`, `length`, `content_filter`, …) and `reasoning_tokens`
-(tokens spent thinking). A `length` finish with no description is reported as a
-`vision_failed` warning naming `vision.max_tokens`, not as an empty answer.
+Optional fields appear when applicable:
+`finish_reason` (`stop`, `length`, `content_filter`, …), `reasoning_tokens`
+(tokens spent thinking), `mode` (`document`, `ui`, `chart`, `table` when non-default),
+and `structured` (parsed JSON payload when `--schema` / `response_schema` was supplied).
+A `length` finish with no description is reported as a `vision_failed` warning naming
+`vision.max_tokens`, not as an empty answer; invalid JSON on a schema request emits
+`vision_schema_parse_failed`.
 
 `sent_width`/`sent_height` are what the model actually received after downscaling
 (`vision.max_image_dimension`, `vision.max_request_mb`); the rest of the report
@@ -141,7 +144,7 @@ Codes currently emitted: `ocr_unavailable`, `ocr_language_missing`,
 `colors_no_opaque_samples`, `image_mime_mismatch`, `ocr_structure_unavailable`,
 `ocr_low_confidence`, `layout_no_text_regions`, `layout_low_confidence_blocks`,
 `diff_regions_truncated`, `vision_failed`, `vision_unauthorized`,
-`vision_rate_limited`, `vision_timeout`.
+`vision_rate_limited`, `vision_timeout`, `vision_schema_parse_failed`.
 Consumers should treat unknown codes as informational.
 
 When every sampled pixel is transparent the palette is empty and
@@ -161,3 +164,7 @@ Uses the same `schema_version: "1.0"`, `tool`, `ImageMeta`, `RegionMeta`, `Bbox`
 - `color_diff`: `before_average_hex`, `after_average_hex`, `brightness_delta`, `saturation_delta`, `grid_width`, `grid_height`, `grid_cells_changed`, `grid_changed_percentage`.
 - `ocr_diff`: `null` when disabled or unavailable, else `{ available, untrusted: true, before_text, after_text, text_changed, before_confidence, after_confidence, added_lines, removed_lines, changed_blocks }`. Each `changed_blocks[]` entry has `status` (`"added"`, `"removed"`, `"modified"`, or `"moved"`), `position`, `bbox`, `before_text`, and `after_text`.
 - `processing`: `duration_ms` and `stages`: `decode`, `pixel_diff`, `colors`, `ocr`, `vision`.
+
+## Batch report (multiple images, multi-page PDFs, or MCP `analyze_images`)
+
+Uses `schema_version: "1.0"`, `tool`, `summary`: `{ total, succeeded, failed, duration_ms }`, and `items[]`: `{ source, page? , report?, error? }`, where each `report` has the standard single-image JSON shape above (and `image.frame`, `image.frame_count`, or `image.page` appear on `ImageMeta` when frame selection or PDF rendering was used).

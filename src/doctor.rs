@@ -113,7 +113,34 @@ pub fn render(config: &Config, config_path: Option<&Path>) -> String {
         config.colors.quantization_bits
     ));
     out.push_str(&format!(
-        "layout: enabled={}\nmcp: stdio transport, allowed directories: {}\n",
+        "pdf: {} (dpi={}, max_pages={}, timeout={}s)\n",
+        match crate::pdf::backend_path() {
+            Some(path) => format!("pdftoppm at {}", path.display()),
+            None => "pdftoppm not found (PDF input unavailable)".to_string(),
+        },
+        config.pdf.dpi,
+        config.pdf.max_pages,
+        config.pdf.timeout_seconds,
+    ));
+    out.push_str(&format!(
+        "clipboard: {}\n",
+        crate::clipboard::available_tool()
+            .unwrap_or("no clipboard image utility found (install wl-paste, xclip, or pngpaste)")
+    ));
+    out.push_str(&format!(
+        "cache: enabled={} dir={} max_entries={}\n",
+        config.cache.enabled,
+        config
+            .cache
+            .dir
+            .clone()
+            .or_else(crate::cache::default_dir)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(unresolved)".to_string()),
+        config.cache.max_entries,
+    ));
+    out.push_str(&format!(
+        "layout: enabled={}\nmcp: stdio transport (and --http streamable-http), allowed directories: {}\n",
         config.layout.enabled,
         if config.mcp.allowed_directories.is_empty() {
             "(any path the server can read — see docs/mcp.md)".to_string()

@@ -4,7 +4,9 @@
 pub mod analysis;
 pub mod auto_redact;
 pub mod base64;
+pub mod cache;
 pub mod cli;
+pub mod clipboard;
 pub mod config;
 pub mod diff;
 pub mod doctor;
@@ -12,7 +14,9 @@ pub mod error;
 pub mod exif;
 pub mod input;
 pub mod mcp;
+pub mod mcp_http;
 pub mod output;
+pub mod pdf;
 pub mod report;
 pub mod vision;
 

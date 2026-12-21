@@ -1,11 +1,12 @@
 # CLI
 
 ```
-omma [OPTIONS] [IMAGE]
-omma analyze [OPTIONS] [IMAGE]
+omma [OPTIONS] [IMAGE...]
+omma --clipboard [OPTIONS]
+omma analyze [OPTIONS] [IMAGE...]
 omma diff [OPTIONS] <BEFORE> <AFTER>
 omma doctor [--config FILE]
-omma mcp serve [--config FILE]
+omma mcp serve [--config FILE] [--http ADDR]
 ```
 
 `omma IMAGE` and `omma analyze IMAGE` are the same command; both are supported
@@ -100,6 +101,14 @@ answer.
 | `--redact X,Y,W,H` | Paint a rectangle out before OCR, colours, layout and any upload; repeatable. Boxes past the edge are clamped to the frame; zero-size or out-of-origin boxes exit 2 |
 | `--redact-auto` | Use local OCR to detect and hide card numbers, email addresses and phone numbers. Stops with exit 3 if OCR cannot complete |
 | `--ask "…"` / `--vision` | Ask the configured vision model / ask the default question |
+| `--mode general\|document\|ui\|chart\|table` | Task-tuned vision prompt preset (for local VLM-OCR models like PaddleOCR-VL, GLM-OCR, DeepSeek-OCR 2, Qwen2.5-VL, or hosted VLMs) |
+| `--schema FILE` | JSON Schema file for OpenAI-compatible structured vision extraction (implies `--vision`; parsed output in `vision.structured`) |
+| `--annotate grid\|regions\|both`, `--annotate-grid` | Overlay Set-of-Mark coordinate grid and/or numbered `[N]` region badges on the image sent to the vision model |
+| `--save-annotated FILE` | Save the Set-of-Mark annotated PNG copy to `FILE` |
+| `--clipboard` | Read the image directly from the OS clipboard (`wl-paste`, `xclip`, `pngpaste`, PowerShell) |
+| `--frame N` | Select 0-indexed frame from an animated GIF, WebP, or APNG |
+| `--pages SPEC`, `--dpi N` | Render 1-indexed PDF page(s) via `pdftoppm`, e.g. `1`, `1-3`, `1,3,5` (default `1`, 150 DPI) |
+| `--cache` / `--no-cache` | Enable or disable the local SHA-256 disk cache for deterministic runs |
 | `--model NAME` | Vision model for this run |
 | `--max-colors N` | Dominant colours to report (1–64) |
 | `--language LANG` | OCR languages, repeatable or comma-separated |

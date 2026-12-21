@@ -57,6 +57,15 @@ pub struct ImageMeta {
     /// EXIF orientation (2..=8) applied during decode; absent when normal/unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orientation: Option<u16>,
+    /// 0-indexed frame analyzed when an animated frame was selected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<u32>,
+    /// Total frames detected when frame selection ran on an animated image.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_count: Option<u32>,
+    /// 1-indexed PDF page number when rendered from a PDF document.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -248,6 +257,21 @@ pub struct Region {
     pub confidence: Option<f64>,
     pub reading_order: u32,
     pub block: u32,
+    /// Measured WCAG 2.1 foreground-vs-background colour contrast inside the box.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contrast: Option<Contrast>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct Contrast {
+    /// WCAG 2.1 contrast ratio (1.0–21.0).
+    pub ratio: f64,
+    pub foreground_hex: String,
+    pub background_hex: String,
+    pub aa_normal: bool,
+    pub aa_large: bool,
+    pub aaa_normal: bool,
+    pub aaa_large: bool,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -275,6 +299,12 @@ pub struct VisionOut {
     /// A reasoning model can spend the whole budget here and return no answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u64>,
+    /// Prompt mode preset used (`document`, `ui`, `chart`, `table`); omitted for default `general`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Parsed structured JSON payload when `--schema` / `response_schema` was supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -409,6 +439,40 @@ pub struct DiffStages {
 }
 
 impl DiffReport {
+    pub fn to_json(&self, pretty: bool) -> crate::error::Result<String> {
+        to_json_value(self, pretty)
+    }
+}
+
+/// Multi-image or multi-page PDF batch report envelope.
+#[derive(Debug, Serialize, Clone)]
+pub struct BatchReport {
+    pub schema_version: &'static str,
+    pub tool: Tool,
+    pub summary: BatchSummary,
+    pub items: Vec<BatchItem>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct BatchSummary {
+    pub total: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct BatchItem {
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl BatchReport {
     pub fn to_json(&self, pretty: bool) -> crate::error::Result<String> {
         to_json_value(self, pretty)
     }

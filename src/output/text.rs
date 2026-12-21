@@ -3,7 +3,7 @@
 
 use std::fmt::Write;
 
-use crate::report::{DiffReport, Report};
+use crate::report::{BatchReport, DiffReport, Report};
 
 /// Image-derived text reaches a terminal, so control characters are removed: a
 /// file name or a model answer must not be able to emit escape sequences.
@@ -34,19 +34,23 @@ pub fn render(report: &Report) -> String {
         image.aspect_ratio
     );
     let alpha = if image.has_alpha { ", alpha" } else { "" };
-    let animated = match image.animated {
-        Some(true) => ", animated (first frame analyzed)",
-        Some(false) => "",
-        None => "",
+    let animated = match (image.animated, image.frame, image.frame_count) {
+        (_, Some(f), Some(total)) => format!(", frame {f}/{total}"),
+        (Some(true), _, _) => ", animated (first frame analyzed)".to_string(),
+        _ => String::new(),
     };
+    let page = image
+        .page
+        .map(|p| format!(", pdf page {p}"))
+        .unwrap_or_default();
     let oriented = image
         .orientation
         .map(|o| format!(", exif orientation {o} applied"))
         .unwrap_or_default();
     let _ = writeln!(
         out,
-        "{} pixels, {}{}{}{}, dhash {}",
-        image.pixel_count, image.color_type, alpha, animated, oriented, image.phash
+        "{} pixels, {}{}{}{}{}, dhash {}",
+        image.pixel_count, image.color_type, alpha, animated, page, oriented, image.phash
     );
     if let Some(region) = &report.region {
         let _ = writeln!(
@@ -184,15 +188,32 @@ pub fn render(report: &Report) -> String {
             let _ = writeln!(out, "(no text regions)");
         }
         for region in &layout.regions {
+            let contrast_note = region
+                .contrast
+                .as_ref()
+                .map(|c| {
+                    let level = if c.aaa_normal {
+                        "AAA"
+                    } else if c.aa_normal {
+                        "AA"
+                    } else if c.aa_large {
+                        "AA-large"
+                    } else {
+                        "FAIL"
+                    };
+                    format!("  [contrast {:.1}:1 {}]", c.ratio, level)
+                })
+                .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "  #{} {}  [{},{} {}x{}]  {}",
+                "  #{} {}  [{},{} {}x{}]{}  {}",
                 region.reading_order + 1,
                 region.position,
                 region.bbox.x,
                 region.bbox.y,
                 region.bbox.width,
                 region.bbox.height,
+                contrast_note,
                 safe(&region.content)
             );
         }
@@ -231,14 +252,25 @@ pub fn render(report: &Report) -> String {
     }
 
     if let Some(vision) = &report.vision {
+        let mode_note = vision
+            .mode
+            .as_deref()
+            .map(|m| format!(", mode {}", safe(m)))
+            .unwrap_or_default();
         let _ = writeln!(
             out,
-            "\n== asked ({}, {} [untrusted])",
+            "\n== asked ({}, {}{} [untrusted])",
             safe(vision.provider),
-            safe(&vision.model)
+            safe(&vision.model),
+            mode_note
         );
         let _ = writeln!(out, "Q: {}", safe(&vision.question));
         let _ = writeln!(out, "A: {}", safe(&vision.description));
+        if let Some(structured) = &vision.structured
+            && let Ok(pretty) = serde_json::to_string_pretty(structured)
+        {
+            let _ = writeln!(out, "structured [untrusted]:\n{}", safe(&pretty));
+        }
     }
 
     if !report.warnings.is_empty() {
@@ -420,14 +452,25 @@ pub fn render_diff(report: &DiffReport) -> String {
     }
 
     if let Some(vision) = &report.vision {
+        let mode_note = vision
+            .mode
+            .as_deref()
+            .map(|m| format!(", mode {}", safe(m)))
+            .unwrap_or_default();
         let _ = writeln!(
             out,
-            "\n== asked ({}, {} [untrusted])",
+            "\n== asked ({}, {}{} [untrusted])",
             safe(vision.provider),
-            safe(&vision.model)
+            safe(&vision.model),
+            mode_note
         );
         let _ = writeln!(out, "Q: {}", safe(&vision.question));
         let _ = writeln!(out, "A: {}", safe(&vision.description));
+        if let Some(structured) = &vision.structured
+            && let Ok(pretty) = serde_json::to_string_pretty(structured)
+        {
+            let _ = writeln!(out, "structured [untrusted]:\n{}", safe(&pretty));
+        }
     }
 
     if !report.warnings.is_empty() {
@@ -459,4 +502,67 @@ fn format_redaction_summary(redactions: &[crate::report::RegionMeta]) -> String 
         })
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+pub fn render_batch(batch: &BatchReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "== batch ({} items: {} succeeded, {} failed, {} ms)",
+        batch.summary.total,
+        batch.summary.succeeded,
+        batch.summary.failed,
+        batch.summary.duration_ms
+    );
+    for (idx, item) in batch.items.iter().enumerate() {
+        let page = item
+            .page
+            .map(|p| format!(" (page {p})"))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "\n--- [{}/{}] {}{}",
+            idx + 1,
+            batch.summary.total,
+            safe(&item.source),
+            page
+        );
+        if let Some(err) = &item.error {
+            let _ = writeln!(out, "error: {}", safe(err));
+        } else if let Some(report) = &item.report {
+            let dims = report
+                .get("image")
+                .map(|img| {
+                    format!(
+                        "{} {}x{}",
+                        img.get("format").and_then(|v| v.as_str()).unwrap_or("?"),
+                        img.get("analyzed_width")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
+                        img.get("analyzed_height")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
+                    )
+                })
+                .unwrap_or_default();
+            let _ = writeln!(out, "image: {dims}");
+            if let Some(text) = report
+                .get("ocr")
+                .and_then(|o| o.get("text"))
+                .and_then(|t| t.as_str())
+                && !text.is_empty()
+            {
+                let _ = writeln!(out, "ocr [untrusted]: {}", safe(text));
+            }
+            if let Some(desc) = report
+                .get("vision")
+                .and_then(|v| v.get("description"))
+                .and_then(|d| d.as_str())
+                && !desc.is_empty()
+            {
+                let _ = writeln!(out, "vision [untrusted]: {}", safe(desc));
+            }
+        }
+    }
+    out
 }

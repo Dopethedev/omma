@@ -56,6 +56,16 @@ detect_secrets = true
 detect_ssn = true
 custom_prefixes = []
 
+[pdf]
+dpi = 150
+max_pages = 20
+timeout_seconds = 30
+
+[cache]
+enabled = false
+# dir = "/path/to/cache"
+max_entries = 256
+
 # Restrict which paths the MCP server may read. Empty means any path this
 # process can read — fine for a single-user desktop, wrong for anything shared.
 [mcp]

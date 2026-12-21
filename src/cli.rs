@@ -5,8 +5,10 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
+use crate::analysis::annotate::AnnotateMode;
 use crate::config::{Config, Detail, OutputFormat, VisionDiffMode};
 use crate::error::{Error, Result};
+use crate::vision::VisionMode;
 
 pub const DEFAULT_QUESTION: &str = "Describe this image.";
 
@@ -63,6 +65,10 @@ pub struct ServeArgs {
     /// Configuration file to use.
     #[arg(long, value_name = "FILE")]
     pub config: Option<PathBuf>,
+
+    /// Serve MCP over Streamable HTTP on ADDR (e.g. 127.0.0.1:8787) instead of stdio.
+    #[arg(long, value_name = "ADDR")]
+    pub http: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -74,9 +80,26 @@ pub struct DoctorArgs {
 
 #[derive(Debug, Args, Default)]
 pub struct AnalyzeArgs {
-    /// Image file to analyze, or `-` to read from stdin.
+    /// Image or PDF file(s) to analyze, or `-` to read from stdin. Pass multiple
+    /// paths for batch mode.
     #[arg(value_name = "IMAGE")]
-    pub image: Option<String>,
+    pub images: Vec<String>,
+
+    /// Read an image directly from the OS clipboard (`wl-paste`, `xclip`, `pngpaste`, PowerShell).
+    #[arg(long)]
+    pub clipboard: bool,
+
+    /// Select a 0-indexed frame from an animated GIF, WebP, or APNG.
+    #[arg(long, value_name = "N")]
+    pub frame: Option<u32>,
+
+    /// PDF page selection (1-indexed), e.g. `1`, `1-3`, or `1,3,5` (default: 1).
+    #[arg(long, value_name = "SPEC")]
+    pub pages: Option<String>,
+
+    /// Rasterization DPI for PDF inputs (36-600, default: 150).
+    #[arg(long, value_name = "DPI")]
+    pub dpi: Option<u32>,
 
     /// Emit JSON (alias for --format json).
     #[arg(long)]
@@ -109,7 +132,7 @@ pub struct AnalyzeArgs {
     #[arg(long, value_name = "X,Y,W,H", action = clap::ArgAction::Append)]
     pub redact: Vec<String>,
 
-    /// Detect and hide card numbers, email addresses and phone numbers.
+    /// Detect and hide card numbers, email addresses, phone numbers, SSNs and API secrets.
     #[arg(long = "redact-auto")]
     pub redact_auto: bool,
 
@@ -120,6 +143,26 @@ pub struct AnalyzeArgs {
     /// Run vision analysis with the default question.
     #[arg(long)]
     pub vision: bool,
+
+    /// Vision prompt preset: general (default), document, ui, chart, or table.
+    #[arg(long, value_name = "MODE")]
+    pub mode: Option<String>,
+
+    /// Path to a JSON Schema file for structured vision extraction (implies --vision).
+    #[arg(long, value_name = "FILE")]
+    pub schema: Option<PathBuf>,
+
+    /// Overlay Set-of-Mark grounding markers on the vision copy: grid, regions, or both.
+    #[arg(long, value_name = "MODE")]
+    pub annotate: Option<String>,
+
+    /// Shorthand for `--annotate grid`.
+    #[arg(long = "annotate-grid")]
+    pub annotate_grid: bool,
+
+    /// Write the Set-of-Mark annotated image PNG to this path.
+    #[arg(long = "save-annotated", value_name = "FILE")]
+    pub save_annotated: Option<PathBuf>,
 
     /// Vision model name to use.
     #[arg(long, value_name = "MODEL")]
@@ -144,6 +187,14 @@ pub struct AnalyzeArgs {
     /// Run layout analysis only (plus image metadata).
     #[arg(long)]
     pub layout: bool,
+
+    /// Enable the local SHA-256 disk cache for deterministic analyses.
+    #[arg(long)]
+    pub cache: bool,
+
+    /// Disable the local SHA-256 disk cache for this run.
+    #[arg(long = "no-cache")]
+    pub no_cache: bool,
 
     /// Write the result to this file instead of stdout.
     #[arg(long, value_name = "FILE")]
@@ -341,7 +392,51 @@ impl AnalyzeArgs {
 
     /// `None` means "do not run vision".
     pub fn question(&self) -> Option<String> {
-        resolve_question(self.ask.as_deref(), self.vision, DEFAULT_QUESTION)
+        let mode = self
+            .mode
+            .as_deref()
+            .and_then(VisionMode::parse)
+            .unwrap_or_default();
+        if let Some(ask) = &self.ask {
+            return Some(ask.clone());
+        }
+        if self.vision || self.schema.is_some() {
+            return Some(mode.default_question().to_string());
+        }
+        None
+    }
+
+    pub fn vision_mode(&self) -> Result<VisionMode> {
+        match self.mode.as_deref() {
+            Some(raw) => VisionMode::parse(raw).ok_or_else(|| {
+                Error::Usage(format!(
+                    "unknown --mode {raw:?}; expected general, document, ui, chart or table"
+                ))
+            }),
+            None => Ok(VisionMode::General),
+        }
+    }
+
+    pub fn annotate_mode(&self) -> Result<Option<AnnotateMode>> {
+        let named = match self.annotate.as_deref() {
+            Some(raw) => Some(AnnotateMode::parse(raw).ok_or_else(|| {
+                Error::Usage(format!(
+                    "unknown --annotate {raw:?}; expected grid, regions or both"
+                ))
+            })?),
+            None => None,
+        };
+        if self.annotate_grid {
+            if let Some(mode) = named
+                && mode != AnnotateMode::Grid
+            {
+                return Err(Error::Usage(
+                    "--annotate-grid and --annotate contradict each other".to_string(),
+                ));
+            }
+            return Ok(Some(AnnotateMode::Grid));
+        }
+        Ok(named)
     }
 
     pub fn languages(&self) -> Option<Vec<String>> {

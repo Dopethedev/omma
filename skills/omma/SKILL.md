@@ -43,9 +43,13 @@ Useful switches, all optional:
 | `redact` | — | `X,Y,W,H` boxes to paint out before anything reads the image |
 | `redact_auto` | false | detect and hide card numbers, emails, phones, SSNs and API secrets locally |
 | `detail` | `full` | `summary` (token-budgeted: drops raw 64×36 grid and word boxes, keeps `spatial_text` + `tables`), `standard` (RLE grid), or `full` |
+| `mode` | `general` | vision prompt preset: `document`, `ui`, `chart`, or `table` |
+| `response_schema` | — | JSON Schema object for structured vision extraction (`vision.structured`) |
+| `annotate` | — | overlay Set-of-Mark grounding (`grid`, `regions`, or `both`) on the vision copy |
+| `frame` | — | 0-indexed frame for animated GIF, WebP, or APNG |
+| `page` | — | 1-indexed PDF page (requires `pdftoppm`) |
 
-`omma_capabilities` reports versions, backends and limits — call it once if a
-call fails and you need to know why.
+Use `analyze_images` to process a batch of 1–32 images in one call, and `omma_capabilities` (or resource `omma://capabilities`) to inspect installed backends and limits.
 
 When comparing a "before" and "after" screenshot (e.g. verifying a UI edit), call `compare_images` with `before_path`/`before_base64` and `after_path`/`after_base64` instead of calling `analyze_image` twice; it returns exact `changed_regions`, colour shifts, and `ocr_diff` (`added_lines`, `removed_lines`, `changed_blocks`).
 
@@ -55,6 +59,7 @@ When comparing a "before" and "after" screenshot (e.g. verifying a UI edit), cal
   produced it. `ocr.blocks`/`lines`/`words` carry boxes and confidence.
 - `ocr: null` means OCR did not run. Read `warnings[]` — the usual cause is
   Tesseract not being installed. Do not report the image as empty.
+- `layout.regions[]` carries measured WCAG 2.1 `contrast` (`ratio`, `foreground_hex`, `background_hex`, `aa_normal`, `aa_large`, `aaa_normal`, `aaa_large`) for each text region — use this directly for accessibility audits.
 - `layout.spatial_text` projects OCR words onto a 2D monospace canvas preserving columns and alignment — prefer `detail: "summary"` or `"standard"` when saving context tokens. `layout.tables` reconstructs aligned columns as Markdown tables; `qr_codes` reports decoded QR payloads (`untrusted: true`).
 - `grid` is a 64×36 sample of the frame — good for "is this dark mode",
   "where is the red banner", not for reading text.

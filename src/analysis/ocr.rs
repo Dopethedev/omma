@@ -21,6 +21,40 @@ pub const PSM_PASSES: [u32; 2] = [6, 11];
 
 pub const ENGINE: &str = "tesseract";
 
+/// Pluggable local OCR backend interface.
+///
+/// Tesseract is the built-in implementation; library callers and future
+/// pure-Rust / ONNX backends (e.g. `ocrs` or PaddleOCR) implement this trait
+/// without changing the analysis pipeline.
+pub trait OcrBackend: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn is_available(&self) -> bool;
+    fn analyze(&self, image: &DynamicImage, config: &Config) -> Outcome;
+}
+
+/// Built-in Tesseract subprocess OCR backend.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TesseractBackend;
+
+impl OcrBackend for TesseractBackend {
+    fn name(&self) -> &'static str {
+        ENGINE
+    }
+
+    fn is_available(&self) -> bool {
+        backend().is_some()
+    }
+
+    fn analyze(&self, image: &DynamicImage, config: &Config) -> Outcome {
+        analyze(image, config)
+    }
+}
+
+/// Run OCR through an explicit pluggable backend.
+pub fn analyze_with(backend: &dyn OcrBackend, image: &DynamicImage, config: &Config) -> Outcome {
+    backend.analyze(image, config)
+}
+
 /// Refuse to feed Tesseract an upscaled width beyond this; a 4x crop of a wide
 /// strip can otherwise become an absurd bitmap.
 const MAX_OCR_WIDTH: u32 = 16_384;

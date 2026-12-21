@@ -22,6 +22,8 @@ pub struct Config {
     pub layout: Layout,
     pub vision: Vision,
     pub redaction: Redaction,
+    pub pdf: Pdf,
+    pub cache: Cache,
     pub mcp: Mcp,
     pub logging: Logging,
 }
@@ -221,6 +223,48 @@ impl Vision {
                 format!("env {name} (unset)")
             },
         )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Pdf {
+    /// Rasterization resolution in DPI when rendering PDF pages via `pdftoppm`.
+    pub dpi: u32,
+    /// Maximum number of pages allowed in a single `--pages` request.
+    pub max_pages: usize,
+    /// Per-page `pdftoppm` timeout in seconds.
+    pub timeout_seconds: u64,
+}
+
+impl Default for Pdf {
+    fn default() -> Self {
+        Pdf {
+            dpi: 150,
+            max_pages: 20,
+            timeout_seconds: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Cache {
+    /// Enable the SHA-256 local disk cache for deterministic analyses.
+    pub enabled: bool,
+    /// Custom cache directory; defaults to `$XDG_CACHE_HOME/omma` or `~/.cache/omma`.
+    pub dir: Option<PathBuf>,
+    /// Maximum cached entries retained before oldest files are pruned.
+    pub max_entries: usize,
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Cache {
+            enabled: false,
+            dir: None,
+            max_entries: 256,
+        }
     }
 }
 
@@ -477,6 +521,21 @@ impl Config {
                 message: format!("expected side-by-side or separate, got {raw:?}"),
             })?;
         }
+        if let Some(raw) = env("OMMA_PDF_DPI") {
+            self.pdf.dpi = parse_env(&raw, "OMMA_PDF_DPI")?;
+        }
+        if let Some(raw) = env("OMMA_PDF_MAX_PAGES") {
+            self.pdf.max_pages = parse_env(&raw, "OMMA_PDF_MAX_PAGES")?;
+        }
+        if let Some(raw) = env("OMMA_CACHE") {
+            self.cache.enabled = parse_bool(&raw, "OMMA_CACHE")?;
+        }
+        if let Some(raw) = env("OMMA_CACHE_DIR") {
+            self.cache.dir = Some(PathBuf::from(raw));
+        }
+        if let Some(raw) = env("OMMA_CACHE_MAX_ENTRIES") {
+            self.cache.max_entries = parse_env(&raw, "OMMA_CACHE_MAX_ENTRIES")?;
+        }
         if let Some(raw) = env("OMMA_LOG_LEVEL") {
             self.logging.level = raw;
         }
@@ -547,6 +606,15 @@ impl Config {
         }
         if self.vision.max_request_mb == 0 {
             return Err(fail("vision.max_request_mb must be greater than 0".into()));
+        }
+        if !(36..=600).contains(&self.pdf.dpi) {
+            return Err(fail("pdf.dpi must be between 36 and 600".into()));
+        }
+        if !(1..=200).contains(&self.pdf.max_pages) {
+            return Err(fail("pdf.max_pages must be between 1 and 200".into()));
+        }
+        if self.pdf.timeout_seconds == 0 {
+            return Err(fail("pdf.timeout_seconds must be greater than 0".into()));
         }
         if let Some(name) = &self.vision.api_key_env {
             let name = name.trim();
