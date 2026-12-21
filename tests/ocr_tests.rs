@@ -222,3 +222,32 @@ fn a_wrapper_backend_times_out_instead_of_hanging() {
         "expected an ocr_timeout warning, got {codes:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn non_executable_file_in_path_does_not_shadow_tesseract() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_path("non-exec-tesseract");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let fake = dir.join("tesseract");
+    std::fs::write(&fake, "not executable").expect("write");
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+
+    let path = format!(
+        "{}:{}",
+        dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = run_env(&[&fixture("text.png"), "--json"], &[("PATH", &path)]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(code(&output), 0, "{}", stderr_text(&output));
+    if ocr_available() {
+        let json = json_of(&output);
+        assert!(
+            json["ocr"].is_object(),
+            "non-executable file shadowed real tesseract: {:?}",
+            json["warnings"]
+        );
+    }
+}

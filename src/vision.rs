@@ -37,6 +37,7 @@ pub fn check_endpoint(vision: &Vision) -> Result<()> {
             message: format!("{raw:?} has no scheme; expected http:// or https://"),
         });
     };
+    let scheme = scheme.to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
         return Err(Error::Config {
             path: "vision.endpoint".to_string(),
@@ -87,8 +88,11 @@ pub fn is_loopback(authority: &str) -> bool {
         authority.split(':').next().unwrap_or("")
     };
     let host = host.to_ascii_lowercase();
-    if host == "localhost" || host == "::1" {
+    if host == "localhost" {
         return true;
+    }
+    if let Ok(addr) = host.parse::<std::net::Ipv6Addr>() {
+        return addr.is_loopback();
     }
     // Only a real IPv4 literal counts. A prefix test would accept
     // "127.0.0.1.attacker.example", which resolves wherever its owner wants —
@@ -138,6 +142,9 @@ impl std::fmt::Display for VisionError {
     }
 }
 
+/// Cap HTTP response bodies so a misbehaving or hostile endpoint cannot exhaust RAM.
+const MAX_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
+
 /// Ask the configured endpoint one question about one image.
 pub fn ask(
     image: &DynamicImage,
@@ -149,9 +156,14 @@ pub fn ask(
             "no vision model configured (vision.model / --model)".to_string(),
         ));
     }
+    // Enforce endpoint policy here as well so direct library callers cannot
+    // bypass loopback / HTTPS restrictions.
+    if let Err(err) = check_endpoint(vision) {
+        return Err(VisionError::failed(err.to_string()));
+    }
     let key = vision.resolved_api_key();
     let started = Instant::now();
-    let prepared = prepare(image, vision)?;
+    let prepared = prepare(image, question, vision)?;
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(vision.timeout_seconds)))
         // A local endpoint must not be able to bounce the upload elsewhere.
@@ -192,6 +204,7 @@ pub fn ask(
 
     let request_body = serde_json::to_string(&body)
         .map_err(|err| VisionError::failed(format!("cannot build request: {err}")))?;
+    let request_bytes = request_body.len() as u64;
 
     let mut request = agent
         .post(&vision.endpoint)
@@ -247,6 +260,8 @@ pub fn ask(
     let mut response = response;
     let text = response
         .body_mut()
+        .with_config()
+        .limit(MAX_RESPONSE_BYTES)
         .read_to_string()
         .map_err(|err| VisionError::failed(format!("cannot read response: {err}")))?;
     let payload: serde_json::Value = serde_json::from_str(&text)
@@ -322,7 +337,7 @@ pub fn ask(
         sent_width: prepared.width,
         sent_height: prepared.height,
         downscaled: prepared.downscaled,
-        request_bytes: prepared.png.len() as u64,
+        request_bytes,
         finish_reason,
         reasoning_tokens,
     })
@@ -335,9 +350,21 @@ struct Prepared {
     downscaled: bool,
 }
 
+/// Estimate the final HTTP JSON request size for a PNG payload, accounting for
+/// base64's 4/3 expansion plus JSON framing and prompt text.
+fn estimated_request_bytes(png_len: usize, question_len: usize, model_len: usize) -> u64 {
+    let base64_len = (png_len as u64).div_ceil(3).saturating_mul(4);
+    let overhead = SYSTEM_PROMPT.len() as u64 + question_len as u64 + model_len as u64 + 512;
+    base64_len.saturating_add(overhead)
+}
+
 /// Fit the image inside the configured dimension and byte ceilings: a local model
 /// does not need a 4K upload, and a request that big is slow and often rejected.
-fn prepare(image: &DynamicImage, vision: &Vision) -> std::result::Result<Prepared, VisionError> {
+fn prepare(
+    image: &DynamicImage,
+    question: &str,
+    vision: &Vision,
+) -> std::result::Result<Prepared, VisionError> {
     let limit = vision.max_request_bytes();
     let max_dimension = vision.max_image_dimension.max(1);
     let oversized = image.width() > max_dimension || image.height() > max_dimension;
@@ -350,7 +377,7 @@ fn prepare(image: &DynamicImage, vision: &Vision) -> std::result::Result<Prepare
     let mut downscaled = oversized;
     let mut png = crate::input::encode_png(&working).map_err(VisionError::failed)?;
 
-    while png.len() as u64 > limit {
+    while estimated_request_bytes(png.len(), question.len(), vision.model.len()) > limit {
         let (width, height) = (working.width() * 3 / 4, working.height() * 3 / 4);
         if width < 32 || height < 32 {
             break;
@@ -360,9 +387,9 @@ fn prepare(image: &DynamicImage, vision: &Vision) -> std::result::Result<Prepare
         downscaled = true;
     }
 
-    if png.len() as u64 > limit {
+    if estimated_request_bytes(png.len(), question.len(), vision.model.len()) > limit {
         return Err(VisionError::failed(format!(
-            "cannot fit the image into {} bytes even at {}x{}; raise vision.max_request_mb",
+            "cannot fit the encoded request into {} bytes even at {}x{}; raise vision.max_request_mb",
             limit,
             working.width(),
             working.height()

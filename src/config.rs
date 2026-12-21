@@ -266,7 +266,10 @@ pub fn default_path() -> Option<PathBuf> {
 impl Config {
     /// Load defaults, then the config file (if any), then environment overrides.
     pub fn load(explicit: Option<&Path>) -> Result<(Config, Option<PathBuf>)> {
-        let env_path = std::env::var_os("OMMA_CONFIG").map(PathBuf::from);
+        let env_path = std::env::var_os("OMMA_CONFIG")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let explicit_source = explicit.is_some() || env_path.is_some();
         let path = explicit
             .map(Path::to_path_buf)
             .or(env_path)
@@ -286,7 +289,7 @@ impl Config {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                     // An explicit path that does not exist is a mistake; a
                     // discovered one is simply absent.
-                    if explicit.is_some() || std::env::var_os("OMMA_CONFIG").is_some() {
+                    if explicit_source {
                         return Err(Error::Config {
                             path: path.display().to_string(),
                             message: "file does not exist".to_string(),
@@ -324,6 +327,9 @@ impl Config {
         if let Some(raw) = env("OMMA_MAX_DIMENSION") {
             self.general.max_dimension = parse_env(&raw, "OMMA_MAX_DIMENSION")?;
         }
+        if let Some(raw) = env("OMMA_MAX_ALLOC_MB") {
+            self.general.max_alloc_mb = parse_env(&raw, "OMMA_MAX_ALLOC_MB")?;
+        }
         if let Some(raw) = env("OMMA_OCR_ENABLED") {
             self.ocr.enabled = parse_bool(&raw, "OMMA_OCR_ENABLED")?;
         }
@@ -360,11 +366,17 @@ impl Config {
         if let Some(raw) = env("OMMA_VISION_MAX_TOKENS") {
             self.vision.max_tokens = parse_env(&raw, "OMMA_VISION_MAX_TOKENS")?;
         }
-        if let Some(raw) = env("OMMA_VISION_API_KEY") {
-            self.vision.api_key = Some(raw);
-        }
+        let env_api_key = env("OMMA_VISION_API_KEY");
         if let Some(raw) = env("OMMA_VISION_API_KEY_ENV") {
             self.vision.api_key_env = Some(raw);
+            // Environment overrides config file: clear any file-provided literal
+            // key unless OMMA_VISION_API_KEY is also explicitly set in env.
+            if env_api_key.is_none() {
+                self.vision.api_key = None;
+            }
+        }
+        if let Some(raw) = env_api_key {
+            self.vision.api_key = Some(raw);
         }
         if let Some(raw) = env("OMMA_VISION_REASONING_EFFORT") {
             self.vision.reasoning_effort = Some(raw);
@@ -405,8 +417,12 @@ impl Config {
         if self.general.max_alloc_mb == 0 {
             return Err(fail("general.max_alloc_mb must be greater than 0".into()));
         }
-        if self.ocr.languages.iter().any(|lang| lang.trim().is_empty()) {
-            return Err(fail("ocr.languages must not contain an empty entry".into()));
+        if self.ocr.languages.is_empty()
+            || self.ocr.languages.iter().any(|lang| lang.trim().is_empty())
+        {
+            return Err(fail(
+                "ocr.languages must contain at least one non-empty language".into(),
+            ));
         }
         if self.ocr.timeout_seconds == 0 {
             return Err(fail("ocr.timeout_seconds must be greater than 0".into()));
@@ -433,6 +449,9 @@ impl Config {
         }
         if self.vision.timeout_seconds == 0 {
             return Err(fail("vision.timeout_seconds must be greater than 0".into()));
+        }
+        if self.vision.max_tokens == 0 {
+            return Err(fail("vision.max_tokens must be greater than 0".into()));
         }
         if self.vision.max_image_dimension == 0 || self.vision.max_image_dimension > 16384 {
             return Err(fail(

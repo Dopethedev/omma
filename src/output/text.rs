@@ -56,6 +56,14 @@ pub fn render(report: &Report) -> String {
             region.source_height
         );
     }
+    if !report.redactions.is_empty() {
+        let _ = writeln!(
+            out,
+            "redactions: {} box(es) hidden ({})",
+            report.redactions.len(),
+            format_redaction_summary(&report.redactions)
+        );
+    }
 
     match &report.ocr {
         Some(ocr) => {
@@ -70,7 +78,10 @@ pub fn render(report: &Report) -> String {
             let _ = writeln!(
                 out,
                 "\n== text (OCR [untrusted], {}, psm {}{}{})",
-                ocr.language, ocr.psm, confidence, upscaled
+                safe(&ocr.language),
+                ocr.psm,
+                confidence,
+                upscaled
             );
             if ocr.text.is_empty() {
                 let _ = writeln!(out, "(no text found)");
@@ -112,18 +123,24 @@ pub fn render(report: &Report) -> String {
     match &report.grid {
         Some(grid) => {
             // The terminal gets every Nth cell of the same measured grid so a
-            // 64-wide map stays readable; JSON carries every cell.
-            let stride = grid.width.div_ceil(16).max(1) as usize;
+            // 64-wide or tall map stays readable; JSON carries every cell.
+            let stride_x = grid.width.div_ceil(16).max(1) as usize;
+            let stride_y = grid.height.div_ceil(16).max(1) as usize;
+            let stride_desc = if stride_x == stride_y {
+                format!("every {stride_x}. cell")
+            } else {
+                format!("every {stride_x}. col / {stride_y}. row")
+            };
             let _ = writeln!(
                 out,
-                "\ncolour grid {}x{} (hex per cell, every {stride}. cell left → right, top → bottom; \
+                "\ncolour grid {}x{} (hex per cell, {stride_desc} left → right, top → bottom; \
                  JSON carries all {}x{})",
                 grid.width, grid.height, grid.width, grid.height
             );
-            for row in grid.cells.iter().step_by(stride) {
+            for row in grid.cells.iter().step_by(stride_y) {
                 let line: Vec<&str> = row
                     .iter()
-                    .step_by(stride)
+                    .step_by(stride_x)
                     .map(|cell| cell.as_deref().unwrap_or("-------"))
                     .collect();
                 let _ = writeln!(out, "{}", line.join(" "));
@@ -161,7 +178,8 @@ pub fn render(report: &Report) -> String {
         let _ = writeln!(
             out,
             "\n== asked ({}, {} [untrusted])",
-            vision.provider, vision.model
+            safe(vision.provider),
+            safe(&vision.model)
         );
         let _ = writeln!(out, "Q: {}", safe(&vision.question));
         let _ = writeln!(out, "A: {}", safe(&vision.description));
@@ -170,7 +188,7 @@ pub fn render(report: &Report) -> String {
     if !report.warnings.is_empty() {
         let _ = writeln!(out, "\nwarnings");
         for warning in &report.warnings {
-            let _ = writeln!(out, "  {}: {}", warning.code, warning.message);
+            let _ = writeln!(out, "  {}: {}", warning.code, safe(&warning.message));
         }
     }
 
@@ -231,6 +249,14 @@ pub fn render_diff(report: &DiffReport) -> String {
             region.height,
             region.source_width,
             region.source_height
+        );
+    }
+    if !report.before_redactions.is_empty() || !report.after_redactions.is_empty() {
+        let _ = writeln!(
+            out,
+            "redactions: before {} box(es), after {} box(es)",
+            report.before_redactions.len(),
+            report.after_redactions.len()
         );
     }
 
@@ -299,7 +325,7 @@ pub fn render_diff(report: &DiffReport) -> String {
                 "\n== text diff (OCR [untrusted], changed={})",
                 ocr.text_changed
             );
-            if !ocr.text_changed {
+            if !ocr.text_changed && ocr.changed_blocks.is_empty() {
                 let _ = writeln!(out, "(no text changes)");
             } else {
                 for line in &ocr.removed_lines {
@@ -336,7 +362,8 @@ pub fn render_diff(report: &DiffReport) -> String {
         let _ = writeln!(
             out,
             "\n== asked ({}, {} [untrusted])",
-            vision.provider, vision.model
+            safe(vision.provider),
+            safe(&vision.model)
         );
         let _ = writeln!(out, "Q: {}", safe(&vision.question));
         let _ = writeln!(out, "A: {}", safe(&vision.description));
@@ -345,7 +372,7 @@ pub fn render_diff(report: &DiffReport) -> String {
     if !report.warnings.is_empty() {
         let _ = writeln!(out, "\nwarnings");
         for warning in &report.warnings {
-            let _ = writeln!(out, "  {}: {}", warning.code, warning.message);
+            let _ = writeln!(out, "  {}: {}", warning.code, safe(&warning.message));
         }
     }
 
@@ -360,4 +387,15 @@ pub fn render_diff(report: &DiffReport) -> String {
         report.processing.stages.vision
     );
     out
+}
+
+fn format_redaction_summary(redactions: &[crate::report::RegionMeta]) -> String {
+    redactions
+        .iter()
+        .map(|r| match r.source {
+            Some(source) => format!("{source} {},{} {}x{}", r.x, r.y, r.width, r.height),
+            None => format!("{},{} {}x{}", r.x, r.y, r.width, r.height),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }

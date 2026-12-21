@@ -14,8 +14,6 @@ use crate::error::{Error, Result};
 use crate::report::RegionMeta;
 
 pub struct Decoded {
-    /// The original encoded bytes, still used for the optional vision call.
-    pub bytes: Vec<u8>,
     pub filename: String,
     pub format: ImageFormat,
     pub file_size: u64,
@@ -70,7 +68,10 @@ pub fn read_bytes(
             .lock()
             .take(limit.saturating_add(1))
             .read_to_end(&mut buf)
-            .map_err(|err| Error::Usage(format!("cannot read stdin: {err}")))?;
+            .map_err(|source| Error::Io {
+                path: std::path::PathBuf::from("-"),
+                source,
+            })?;
         let size = buf.len() as u64;
         if size > limit {
             return Err(Error::TooLarge { size, limit });
@@ -82,19 +83,28 @@ pub fn read_bytes(
     }
 
     let path = Path::new(source);
-    let file = std::fs::File::open(path).map_err(|err| map_open_error(path, err))?;
+    // Enforce the directory allowlist BEFORE opening the file so an MCP caller
+    // cannot probe existence/permissions/sizes outside allowed roots or block
+    // on a FIFO outside them.
+    if !roots.is_empty() {
+        precheck_path_inside_roots(path, roots)?;
+    }
+
+    let file = open_nonblocking(path)?;
     let meta = file.metadata().map_err(|err| map_open_error(path, err))?;
     if !meta.is_file() {
         return Err(Error::NotRegularFile(path.to_path_buf()));
+    }
+    // Re-verify against the opened handle (TOCTOU protection) BEFORE checking
+    // file size so size limits cannot act as an oracle on swapped paths.
+    if !roots.is_empty() {
+        require_opened_file_inside(path, &meta, roots)?;
     }
     if meta.len() > limit {
         return Err(Error::TooLarge {
             size: meta.len(),
             limit,
         });
-    }
-    if !roots.is_empty() {
-        require_opened_file_inside(path, &meta, roots)?;
     }
 
     let mut bytes = Vec::new();
@@ -184,20 +194,38 @@ pub fn decode(source: &str, bytes: Vec<u8>, file_size: u64, config: &Config) -> 
         source_height: height,
         region: None,
         image,
-        bytes,
     })
 }
 
 fn map_decode_error(err: image::ImageError, config: &Config, bytes: &[u8]) -> Error {
     let text = err.to_string();
-    if text.contains("limit") || text.contains("Limits") {
-        // The decoder refused before allocating; read the header (no decode) so
-        // the error names the image's real size rather than the limit twice.
-        let (width, height) = probe_dimensions(bytes)
-            .unwrap_or((config.general.max_dimension, config.general.max_dimension));
+    if matches!(err, image::ImageError::Limits(_))
+        || text.contains("limit")
+        || text.contains("Limits")
+    {
+        // The decoder refused before allocating; distinguish dimension/pixel
+        // limits from memory allocation limits using the header dimensions.
+        if let Some((width, height)) = probe_dimensions(bytes) {
+            let pixels = u64::from(width) * u64::from(height);
+            if width > config.general.max_dimension
+                || height > config.general.max_dimension
+                || pixels > config.general.max_pixels
+            {
+                return Error::Dimensions {
+                    width,
+                    height,
+                    max_pixels: config.general.max_pixels,
+                    max_dimension: config.general.max_dimension,
+                };
+            }
+            return Error::Decode(format!(
+                "image ({width}x{height}) exceeds the configured decode allocation limit ({} MB): {text}",
+                config.general.max_alloc_mb
+            ));
+        }
         return Error::Dimensions {
-            width,
-            height,
+            width: config.general.max_dimension,
+            height: config.general.max_dimension,
             max_pixels: config.general.max_pixels,
             max_dimension: config.general.max_dimension,
         };
@@ -236,17 +264,69 @@ fn filename_of(source: &str) -> String {
         .unwrap_or_else(|| source.to_string())
 }
 
+/// Count GIF image descriptors directly from the raw stream without decoding
+/// any pixel buffers, so animated detection uses O(1) memory and cannot bypass
+/// `max_alloc_mb`.
 fn gif_is_animated(bytes: &[u8]) -> Option<bool> {
-    use image::AnimationDecoder;
-    let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    if bytes.len() < 13 || (!bytes.starts_with(b"GIF87a") && !bytes.starts_with(b"GIF89a")) {
+        return None;
+    }
+    let mut pos = 13usize;
+    let packed = bytes[10];
+    if (packed & 0x80) != 0 {
+        let gct_entries = 1usize << ((packed & 0x07) + 1);
+        pos = pos.checked_add(gct_entries * 3)?;
+    }
+
     let mut frames = 0usize;
-    for frame in decoder.into_frames().take(2) {
-        if frame.is_err() {
+    while pos < bytes.len() {
+        match bytes[pos] {
+            // Trailer: end of GIF stream.
+            0x3B => break,
+            // Extension introducer: skip label + data sub-blocks.
+            0x21 => {
+                pos = pos.checked_add(2)?;
+                pos = skip_gif_sub_blocks(bytes, pos)?;
+            }
+            // Image descriptor.
+            0x2C => {
+                frames += 1;
+                if frames > 1 {
+                    return Some(true);
+                }
+                if pos.checked_add(10)? > bytes.len() {
+                    return None;
+                }
+                let local_packed = bytes[pos + 9];
+                pos += 10;
+                if (local_packed & 0x80) != 0 {
+                    let lct_entries = 1usize << ((local_packed & 0x07) + 1);
+                    pos = pos.checked_add(lct_entries * 3)?;
+                }
+                // LZW minimum code size byte + image data sub-blocks.
+                pos = pos.checked_add(1)?;
+                pos = skip_gif_sub_blocks(bytes, pos)?;
+            }
+            // Padding NULs between blocks occur in some real-world GIFs.
+            0x00 => pos += 1,
+            _ => break,
+        }
+    }
+    (frames > 0).then_some(frames > 1)
+}
+
+fn skip_gif_sub_blocks(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    loop {
+        let len = usize::from(*bytes.get(pos)?);
+        pos += 1;
+        if len == 0 {
+            return Some(pos);
+        }
+        pos = pos.checked_add(len)?;
+        if pos > bytes.len() {
             return None;
         }
-        frames += 1;
     }
-    Some(frames > 1)
 }
 
 /// Parse `X,Y,W,H` into four numbers, rejecting anything malformed.
@@ -307,7 +387,7 @@ pub fn redact(image: &mut DynamicImage, specs: &[String]) -> Result<Vec<RegionMe
         );
         applied.push(RegionMeta {
             source: None,
-            replacement: "blank",
+            replacement: Some("blank"),
             x,
             y,
             width,
@@ -350,7 +430,7 @@ pub fn crop(image: DynamicImage, spec: &str) -> Result<(DynamicImage, RegionMeta
         cropped,
         RegionMeta {
             source: None,
-            replacement: "blank",
+            replacement: None,
             x,
             y,
             width,
@@ -359,6 +439,75 @@ pub fn crop(image: DynamicImage, spec: &str) -> Result<(DynamicImage, RegionMeta
             source_height,
         },
     ))
+}
+
+/// Open a path without blocking on FIFOs/special files on Unix.
+fn open_nonblocking(path: &Path) -> Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    options.open(path).map_err(|err| map_open_error(path, err))
+}
+
+/// Pre-open boundary check: reject any path outside `roots` before opening the
+/// file so callers cannot probe host file existence, permissions or sizes, nor
+/// hang on a special file outside the allowlist.
+fn precheck_path_inside_roots(path: &Path, roots: &[std::path::PathBuf]) -> Result<()> {
+    let canonical_roots: Vec<std::path::PathBuf> = roots
+        .iter()
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .collect();
+    let denied = || {
+        Error::Usage(format!(
+            "{} is outside the allowed directories",
+            path.display()
+        ))
+    };
+    if canonical_roots.is_empty() {
+        return Err(denied());
+    }
+    match std::fs::canonicalize(path) {
+        Ok(canonical) => {
+            if canonical_roots
+                .iter()
+                .any(|root| canonical.starts_with(root))
+            {
+                Ok(())
+            } else {
+                Err(denied())
+            }
+        }
+        Err(err) => {
+            // Only surface NotFound/Permission when the path's nearest existing
+            // ancestor is itself inside an allowed root; otherwise return a
+            // uniform "outside the allowed directories" denial.
+            let abs = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(path))
+                    .unwrap_or_else(|_| path.to_path_buf())
+            };
+            let mut cursor = abs.as_path();
+            while let Some(parent) = cursor.parent() {
+                if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                    if canonical_roots
+                        .iter()
+                        .any(|root| canon_parent.starts_with(root))
+                    {
+                        return Err(map_open_error(path, err));
+                    }
+                    return Err(denied());
+                }
+                cursor = parent;
+            }
+            Err(denied())
+        }
+    }
 }
 
 /// Require the file that was opened to live inside one of the allowed roots.

@@ -265,6 +265,7 @@ Generic client configuration:
     "omma": { "command": "omma", "args": ["mcp", "serve"] }
   }
 }
+```
 
 An agent that holds the bytes can skip the filesystem entirely:
 

@@ -53,7 +53,7 @@ pub struct Outcome {
     pub warning: Option<Warning>,
 }
 
-pub fn analyze(ocr: Option<&crate::report::Ocr>, config: &Config) -> Outcome {
+pub fn analyze(ocr: Option<&crate::report::Ocr>, grid_included: bool, config: &Config) -> Outcome {
     let min_confidence = config.ocr.min_confidence;
     let mut regions = Vec::new();
     let mut skipped = 0usize;
@@ -94,7 +94,7 @@ pub fn analyze(ocr: Option<&crate::report::Ocr>, config: &Config) -> Outcome {
             grid: GridHint {
                 width: config.colors.grid_width,
                 height: config.colors.grid_height,
-                included: true,
+                included: grid_included,
             },
         },
         warning,

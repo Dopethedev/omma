@@ -877,3 +877,80 @@ fn the_finish_reason_and_reasoning_tokens_are_reported_when_present() {
     assert!(json["vision"].get("finish_reason").is_none());
     assert!(json["vision"].get("reasoning_tokens").is_none());
 }
+
+#[test]
+fn warning_messages_from_provider_are_sanitized_in_text_mode() {
+    let body = r#"{"error":{"message":"bad\u001b[2Jrequest"}}"#;
+    let (port, _requests) = spawn_mock(http_response(body));
+    let endpoint = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let output = run_env(
+        &[&fixture("solid.png"), "--no-ocr", "--vision"],
+        &[
+            ("OMMA_VISION_ENDPOINT", endpoint.as_str()),
+            ("OMMA_VISION_MODEL", "test-vl"),
+        ],
+    );
+    assert_eq!(code(&output), 3, "{}", stderr_text(&output));
+    let stdout = stdout_text(&output);
+    assert!(
+        !stdout.contains('\u{1b}'),
+        "an escape sequence in a provider warning reached stdout"
+    );
+}
+
+#[test]
+fn vision_endpoint_policy_is_enforced_in_ask_and_supports_ipv6_and_uppercase_scheme() {
+    assert!(omma::vision::is_loopback("[0:0:0:0:0:0:0:1]:11434"));
+    let mut cfg = omma::config::Vision {
+        enabled: true,
+        endpoint: "HTTPS://api.example.com/v1/chat/completions".to_string(),
+        model: "m".to_string(),
+        allow_remote: true,
+        ..Default::default()
+    };
+    assert!(omma::vision::check_endpoint(&cfg).is_ok());
+
+    // Direct library call to vision::ask must also refuse remote without allow_remote.
+    cfg.allow_remote = false;
+    let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        4,
+        4,
+        image::Rgba([10, 20, 30, 255]),
+    ));
+    let err = omma::vision::ask(&img, "Describe", &cfg).expect_err("must refuse remote");
+    assert!(err.message.contains("loopback"), "{}", err.message);
+}
+
+#[test]
+fn env_api_key_env_overrides_config_file_literal_key() {
+    let body = r#"{"choices":[{"message":{"content":"ok"}}]}"#;
+    let (port, requests) = spawn_mock(http_response(body));
+    let config = write_config(&format!(
+        "[vision]\nenabled = true\nendpoint = \"http://127.0.0.1:{port}/v1/chat/completions\"\n\
+         model = \"test-vl\"\napi_key = \"sk-from-config\"\n"
+    ));
+    let output = run_env(
+        &[
+            &fixture("solid.png"),
+            "--json",
+            "--vision",
+            "--config",
+            &config,
+        ],
+        &[
+            ("OMMA_VISION_API_KEY_ENV", "OMMA_TEST_OVERRIDE_KEY"),
+            ("OMMA_TEST_OVERRIDE_KEY", "sk-from-env-override"),
+        ],
+    );
+    assert_eq!(code(&output), 0, "{}", stderr_text(&output));
+    let request = requests
+        .recv_timeout(Duration::from_secs(10))
+        .expect("mock");
+    assert!(
+        request
+            .to_ascii_lowercase()
+            .contains("authorization: bearer sk-from-env-override"),
+        "env api_key_env must beat config file literal api_key: {request}"
+    );
+    let _ = std::fs::remove_file(config);
+}

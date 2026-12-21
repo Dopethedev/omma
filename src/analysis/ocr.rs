@@ -110,8 +110,19 @@ pub fn analyze(image: &DynamicImage, config: &Config) -> Outcome {
     let languages = usable.join("+");
     let timeout = Duration::from_secs(config.ocr.timeout_seconds);
 
-    // Pass 1 and 2: plain text, exactly as the prototype compared them.
-    let mut best: Option<(usize, String, u32)> = None;
+    // Run both segmentation passes directly as TSV so we get text, boxes,
+    // hierarchy and confidence in 2 spawns instead of 3, and pick the winner by
+    // confidence-weighted character score rather than raw length (which lets
+    // low-confidence texture hallucinations beat clean text).
+    struct PassResult {
+        score: f64,
+        char_count: usize,
+        psm: u32,
+        text: String,
+        structure: Structure,
+    }
+
+    let mut best: Option<PassResult> = None;
     for psm in PSM_PASSES {
         let psm_arg = psm.to_string();
         let args = [
@@ -121,6 +132,7 @@ pub fn analyze(image: &DynamicImage, config: &Config) -> Outcome {
             psm_arg.as_str(),
             "-l",
             languages.as_str(),
+            "tsv",
         ];
         match run(&backend.path, &args, &prepared, timeout) {
             Ok(Run::TimedOut) => {
@@ -147,13 +159,46 @@ pub fn analyze(image: &DynamicImage, config: &Config) -> Outcome {
                     ));
                     continue;
                 }
-                let text = normalize_text(&String::from_utf8_lossy(&stdout));
-                let length = text.chars().count();
-                if best
-                    .as_ref()
-                    .is_none_or(|(best_len, _, _)| length > *best_len)
-                {
-                    best = Some((length, text, psm));
+                let raw_rows = parse_tsv(&String::from_utf8_lossy(&stdout));
+                let rows = match upscaled {
+                    Some(factor) if factor > 1 => {
+                        rescale_rows(&raw_rows, factor, image.width(), image.height())
+                    }
+                    _ => raw_rows,
+                };
+                let structure = Structure::build(&rows, image.width(), image.height());
+                let text = normalize_text(
+                    &structure
+                        .lines
+                        .iter()
+                        .map(|line| line.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+                let char_count = text.chars().count();
+                let score: f64 = structure
+                    .words
+                    .iter()
+                    .map(|word| {
+                        word.text.chars().count() as f64 * (word.confidence.max(0.0) / 100.0)
+                    })
+                    .sum();
+                let is_better = match &best {
+                    None => true,
+                    Some(current) => {
+                        score > current.score
+                            || ((score - current.score).abs() < f64::EPSILON
+                                && char_count > current.char_count)
+                    }
+                };
+                if is_better {
+                    best = Some(PassResult {
+                        score,
+                        char_count,
+                        psm,
+                        text,
+                        structure,
+                    });
                 }
             }
             Err(err) => {
@@ -169,7 +214,13 @@ pub fn analyze(image: &DynamicImage, config: &Config) -> Outcome {
         }
     }
 
-    let Some((_, text, psm)) = best else {
+    let Some(PassResult {
+        psm,
+        text,
+        structure,
+        ..
+    }) = best
+    else {
         warnings.push(warn(
             "ocr_failed",
             "every tesseract pass failed; no text was extracted".to_string(),
@@ -180,54 +231,6 @@ pub fn analyze(image: &DynamicImage, config: &Config) -> Outcome {
         };
     };
 
-    // Pass 3: the winning segmentation, as TSV, for structure.
-    let psm_arg = psm.to_string();
-    let tsv_args = [
-        "stdin",
-        "stdout",
-        "--psm",
-        psm_arg.as_str(),
-        "-l",
-        languages.as_str(),
-        "tsv",
-    ];
-    let rows = match run(&backend.path, &tsv_args, &prepared, timeout) {
-        Ok(Run::Done {
-            status: true,
-            stdout,
-            ..
-        }) => parse_tsv(&String::from_utf8_lossy(&stdout)),
-        Ok(Run::Done { stderr, .. }) => {
-            warnings.push(warn(
-                "ocr_structure_unavailable",
-                format!(
-                    "tsv pass failed: {}; text was still extracted",
-                    first_line(&stderr)
-                ),
-            ));
-            Vec::new()
-        }
-        Ok(Run::TimedOut) => {
-            warnings.push(warn(
-                "ocr_timeout",
-                "tsv pass timed out; text was still extracted".to_string(),
-            ));
-            Vec::new()
-        }
-        Err(err) => {
-            warnings.push(warn(
-                "ocr_structure_unavailable",
-                format!("cannot run tesseract for structure: {err}"),
-            ));
-            Vec::new()
-        }
-    };
-
-    let rows = match upscaled {
-        Some(factor) if factor > 1 => rescale_rows(&rows, factor),
-        _ => rows,
-    };
-    let structure = Structure::build(&rows, image.width(), image.height());
     let confidence = structure.mean_confidence();
     if let Some(mean) = confidence
         && mean < config.ocr.min_confidence
@@ -322,12 +325,30 @@ pub fn which(name: &str) -> Option<PathBuf> {
     for dir in std::env::split_paths(&path) {
         for candidate_name in &names {
             let candidate = dir.join(candidate_name);
-            if candidate.is_file() {
+            if is_executable(&candidate) {
                 return Some(candidate);
             }
         }
     }
     None
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 fn exe_names(name: &str) -> Vec<String> {
@@ -480,8 +501,11 @@ fn run(exe: &Path, args: &[&str], input: &[u8], timeout: Duration) -> std::io::R
 #[cfg(unix)]
 fn stop(child: &mut std::process::Child, pid: i32) {
     // Negative pid addresses the group the child leads, set by process_group(0).
-    unsafe {
-        libc::kill(-pid, libc::SIGKILL);
+    // Guard `pid > 0` so a zero or wrapped pid can never signal our own group.
+    if pid > 0 {
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -512,7 +536,8 @@ pub struct Row {
 pub fn parse_tsv(raw: &str) -> Vec<Row> {
     let mut rows = Vec::new();
     for line in raw.lines().skip(1) {
-        let fields: Vec<&str> = line.split('\t').collect();
+        // Limit to 12 fields so any literal tab inside the text column is kept.
+        let fields: Vec<&str> = line.splitn(12, '\t').collect();
         if fields.len() < 11 {
             continue;
         }
@@ -534,16 +559,22 @@ pub fn parse_tsv(raw: &str) -> Vec<Row> {
 }
 
 /// Tesseract reports boxes in the frame it was given; when that frame was an
-/// upscaled copy, divide the boxes back into analyzed-image pixels so every
-/// coordinate in the report means the same thing.
-fn rescale_rows(rows: &[Row], factor: u32) -> Vec<Row> {
+/// upscaled copy, divide the boxes back into analyzed-image pixels and clamp to
+/// the frame so normalized coordinates never exceed 1.0.
+fn rescale_rows(rows: &[Row], factor: u32, image_width: u32, image_height: u32) -> Vec<Row> {
     rows.iter()
-        .map(|row| Row {
-            left: row.left / factor,
-            top: row.top / factor,
-            width: descend(row.width, factor),
-            height: descend(row.height, factor),
-            ..row.clone()
+        .map(|row| {
+            let left = (row.left / factor).min(image_width);
+            let top = (row.top / factor).min(image_height);
+            let width = descend(row.width, factor).min(image_width.saturating_sub(left));
+            let height = descend(row.height, factor).min(image_height.saturating_sub(top));
+            Row {
+                left,
+                top,
+                width,
+                height,
+                ..row.clone()
+            }
         })
         .collect()
 }
@@ -566,6 +597,29 @@ pub struct Structure {
 
 impl Structure {
     fn build(rows: &[Row], image_width: u32, image_height: u32) -> Structure {
+        use std::collections::HashMap;
+
+        // Index Tesseract hierarchy rows once so box lookups stay O(1) on large pages.
+        let mut level_boxes: HashMap<(u32, u32, u32, u32), &Row> = HashMap::new();
+        for row in rows {
+            if matches!(row.level, 2..=4) && row.width > 0 && row.height > 0 {
+                level_boxes
+                    .entry((row.level, row.block, row.paragraph, row.line))
+                    .or_insert(row);
+            }
+        }
+        let lookup_bbox = |level: u32, key: (u32, u32, u32)| -> Option<Bbox> {
+            let row = level_boxes.get(&(level, key.0, key.1, key.2))?;
+            Some(bbox(
+                row.left,
+                row.top,
+                row.width,
+                row.height,
+                image_width,
+                image_height,
+            ))
+        };
+
         let words: Vec<&Row> = rows
             .iter()
             .filter(|row| row.level == 5 && !row.text.trim().is_empty() && row.confidence >= 0.0)
@@ -597,14 +651,8 @@ impl Structure {
             lines.push(Line {
                 id: format!("{}.{}.{}", first.block, first.paragraph, first.line),
                 text: join_words(&group),
-                bbox: level_bbox(
-                    rows,
-                    4,
-                    (first.block, first.paragraph, first.line),
-                    image_width,
-                    image_height,
-                )
-                .unwrap_or_else(|| bbox(x, y, w, h, image_width, image_height)),
+                bbox: lookup_bbox(4, (first.block, first.paragraph, first.line))
+                    .unwrap_or_else(|| bbox(x, y, w, h, image_width, image_height)),
                 block: first.block,
                 paragraph: first.paragraph,
             });
@@ -617,14 +665,8 @@ impl Structure {
             paragraphs.push(Paragraph {
                 id: format!("{}.{}", first.block, first.paragraph),
                 text: join_words(&group),
-                bbox: level_bbox(
-                    rows,
-                    3,
-                    (first.block, first.paragraph, 0),
-                    image_width,
-                    image_height,
-                )
-                .unwrap_or_else(|| bbox(x, y, w, h, image_width, image_height)),
+                bbox: lookup_bbox(3, (first.block, first.paragraph, 0))
+                    .unwrap_or_else(|| bbox(x, y, w, h, image_width, image_height)),
                 block: first.block,
             });
         }
@@ -637,7 +679,7 @@ impl Structure {
                 id: first.block,
                 text: join_words(&group),
                 confidence: group_confidence(&group),
-                bbox: level_bbox(rows, 2, (first.block, 0, 0), image_width, image_height)
+                bbox: lookup_bbox(2, (first.block, 0, 0))
                     .unwrap_or_else(|| bbox(x, y, w, h, image_width, image_height)),
             });
         }
@@ -659,17 +701,25 @@ impl Structure {
     }
 }
 
-/// Group words by a key, preserving first-seen order (Tesseract's reading order).
-fn group_rows<'a, K: PartialEq>(rows: &[&'a Row], key: impl Fn(&Row) -> K) -> Vec<Vec<&'a Row>> {
-    let mut groups: Vec<(K, Vec<&'a Row>)> = Vec::new();
+/// Group words by a key in O(N), preserving first-seen order (Tesseract's reading order).
+fn group_rows<'a, K: Eq + std::hash::Hash>(
+    rows: &[&'a Row],
+    key: impl Fn(&Row) -> K,
+) -> Vec<Vec<&'a Row>> {
+    use std::collections::HashMap;
+    let mut index_by_key: HashMap<K, usize> = HashMap::new();
+    let mut groups: Vec<Vec<&'a Row>> = Vec::new();
     for row in rows {
         let this = key(row);
-        match groups.iter_mut().find(|(existing, _)| *existing == this) {
-            Some((_, bucket)) => bucket.push(row),
-            None => groups.push((this, vec![row])),
+        if let Some(&idx) = index_by_key.get(&this) {
+            groups[idx].push(row);
+        } else {
+            let idx = groups.len();
+            index_by_key.insert(this, idx);
+            groups.push(vec![row]);
         }
     }
-    groups.into_iter().map(|(_, bucket)| bucket).collect()
+    groups
 }
 
 fn join_words(rows: &[&Row]) -> String {
@@ -706,30 +756,6 @@ fn union(rows: &[&Row]) -> (u32, u32, u32, u32) {
         right.saturating_sub(left),
         bottom.saturating_sub(top),
     )
-}
-
-/// Tesseract's own box for a hierarchy row, when it emitted one.
-fn level_bbox(
-    rows: &[Row],
-    level: u32,
-    key: (u32, u32, u32),
-    image_width: u32,
-    image_height: u32,
-) -> Option<Bbox> {
-    let row = rows.iter().find(|row| {
-        row.level == level && row.block == key.0 && row.paragraph == key.1 && row.line == key.2
-    })?;
-    if row.width == 0 || row.height == 0 {
-        return None;
-    }
-    Some(bbox(
-        row.left,
-        row.top,
-        row.width,
-        row.height,
-        image_width,
-        image_height,
-    ))
 }
 
 pub fn bbox(x: u32, y: u32, width: u32, height: u32, image_width: u32, image_height: u32) -> Bbox {

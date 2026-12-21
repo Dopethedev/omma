@@ -45,8 +45,8 @@ new major value.
 detectable), `analyzed_width`, `analyzed_height`.
 EXIF orientation is not applied and therefore not reported.
 
-`filename` is the path as given, `stdin` for `omma -`, and `inline` when the MCP
-caller sent `image_base64`.
+`filename` is the basename of the input path, `stdin` for `omma -`, and `inline`
+when the MCP caller sent `image_base64`.
 
 ## `region`
 
@@ -138,7 +138,8 @@ Codes currently emitted: `ocr_unavailable`, `ocr_language_missing`,
 `ocr_language_unavailable`, `ocr_failed`, `ocr_timeout`, `ocr_prepare_failed`,
 `colors_no_opaque_samples`, `image_mime_mismatch`, `ocr_structure_unavailable`,
 `ocr_low_confidence`, `layout_no_text_regions`, `layout_low_confidence_blocks`,
-`vision_failed`, `vision_unauthorized`, `vision_rate_limited`, `vision_timeout`.
+`diff_regions_truncated`, `vision_failed`, `vision_unauthorized`,
+`vision_rate_limited`, `vision_timeout`.
 Consumers should treat unknown codes as informational.
 
 When every sampled pixel is transparent the palette is empty and

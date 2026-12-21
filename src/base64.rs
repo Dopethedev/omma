@@ -71,11 +71,10 @@ pub fn encoded_limit(max_decoded: u64) -> usize {
 /// URL-safe alphabet tolerated). Padding, length and size are all checked.
 pub fn decode(input: &str, max_decoded: u64) -> Result<Vec<u8>, DecodeError> {
     let payload = strip_data_uri(input)?;
-    if payload.len() > encoded_limit(max_decoded) {
-        return Err(DecodeError::TooLarge { limit: max_decoded });
-    }
 
-    let mut out = Vec::with_capacity(payload.len() / 4 * 3 + 3);
+    let estimated = payload.len() / 4 * 3 + 3;
+    let cap_limit = usize::try_from(max_decoded.saturating_add(1)).unwrap_or(usize::MAX);
+    let mut out = Vec::with_capacity(estimated.min(cap_limit));
     let mut accumulator: u32 = 0;
     let mut bits = 0u32;
     let mut padding = 0usize;
@@ -110,10 +109,15 @@ pub fn decode(input: &str, max_decoded: u64) -> Result<Vec<u8>, DecodeError> {
     }
 
     if symbols == 0 {
+        if padding > 0 {
+            return Err(DecodeError::BadLength);
+        }
         return Err(DecodeError::Empty);
     }
-    // A group of one symbol, or six dangling bits, cannot come from any byte string.
-    if symbols % 4 == 1 || bits == 6 {
+    // A group of one symbol, or six dangling bits, cannot come from any byte
+    // string; when padding is present, symbols + padding must complete a 4-char
+    // quantum (e.g. reject "QQ=" and "QQQ==").
+    if symbols % 4 == 1 || bits == 6 || (padding > 0 && !(symbols + padding).is_multiple_of(4)) {
         return Err(DecodeError::BadLength);
     }
     if out.is_empty() {
@@ -124,11 +128,13 @@ pub fn decode(input: &str, max_decoded: u64) -> Result<Vec<u8>, DecodeError> {
 
 fn strip_data_uri(input: &str) -> Result<&str, DecodeError> {
     let trimmed = input.trim();
-    let Some(rest) = trimmed.strip_prefix("data:") else {
+    if trimmed.len() < 5 || !trimmed[..5].eq_ignore_ascii_case("data:") {
         return Ok(trimmed);
-    };
+    }
+    let rest = &trimmed[5..];
     let (meta, payload) = rest.split_once(',').ok_or(DecodeError::MalformedDataUri)?;
-    if !meta.ends_with(";base64") {
+    let meta = meta.trim();
+    if meta.len() < 7 || !meta[meta.len() - 7..].eq_ignore_ascii_case(";base64") {
         return Err(DecodeError::MalformedDataUri);
     }
     Ok(payload)
@@ -210,5 +216,28 @@ mod tests {
     fn tolerates_the_url_safe_alphabet() {
         // "??>" encodes to "Pz8+" in standard and "Pz8-" in URL-safe base64.
         assert_eq!(decode("Pz8-", 16).expect("url safe"), b"??>");
+    }
+
+    #[test]
+    fn line_wrapped_payload_near_size_limit_is_not_falsely_rejected() {
+        let raw = vec![0x5Au8; 1024];
+        let encoded = encode(&raw);
+        let wrapped = encoded
+            .as_bytes()
+            .chunks(64)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        assert!(wrapped.len() > encoded_limit(1024));
+        assert_eq!(decode(&wrapped, 1024).expect("wrapped at exact limit"), raw);
+    }
+
+    #[test]
+    fn invalid_padding_counts_are_rejected_and_case_insensitive_data_uri_works() {
+        assert_eq!(decode("QQ=", 16), Err(DecodeError::BadLength));
+        assert_eq!(decode("QQQ==", 16), Err(DecodeError::BadLength));
+        assert_eq!(decode("==", 16), Err(DecodeError::BadLength));
+        let uri = format!("DATA:image/png;BASE64,{}", encode(b"ok"));
+        assert_eq!(decode(&uri, 16).expect("uppercase data uri"), b"ok");
     }
 }

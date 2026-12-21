@@ -304,3 +304,83 @@ fn a_frightening_filename_is_printed_safely() {
     );
     let _ = std::fs::remove_file(&tricky);
 }
+
+#[test]
+fn region_does_not_include_redaction_replacement_field() {
+    let output = run(&[&fixture("text.png"), "--json", "--region", "10,10,100,50"]);
+    assert_eq!(code(&output), 0, "{}", stderr_text(&output));
+    let json = json_of(&output);
+    assert!(
+        json["region"].get("replacement").is_none(),
+        "crop region must not carry replacement: {}",
+        json["region"]
+    );
+}
+
+#[test]
+fn layout_only_populates_regions_and_marks_grid_not_included() {
+    let output = run(&[&fixture("text.png"), "--json", "--layout"]);
+    assert_eq!(code(&output), 0, "{}", stderr_text(&output));
+    let json = json_of(&output);
+    assert!(json["ocr"].is_null());
+    assert!(json["colors"].is_null());
+    assert!(json["grid"].is_null());
+    assert_eq!(json["layout"]["grid"]["included"], false);
+    if ocr_available() {
+        assert!(
+            !json["layout"]["regions"].as_array().unwrap().is_empty(),
+            "layout-only should still extract text regions when tesseract is available"
+        );
+    }
+}
+
+#[test]
+fn cli_is_not_blocked_by_mcp_allowed_directories() {
+    let config = write_config("[mcp]\nallowed_directories = [\"/nonexistent-mcp-only-root\"]\n");
+    let output = run(&[
+        &fixture("solid.png"),
+        "--json",
+        "--no-ocr",
+        "--config",
+        &config,
+    ]);
+    assert_eq!(code(&output), 0, "{}", stderr_text(&output));
+    let _ = std::fs::remove_file(config);
+}
+
+#[test]
+fn config_rejects_empty_ocr_languages_and_zero_max_tokens() {
+    let empty_langs = write_config("[ocr]\nlanguages = []\n");
+    let out = run(&[&fixture("solid.png"), "--config", &empty_langs]);
+    assert_eq!(code(&out), 2, "{}", stderr_text(&out));
+    let _ = std::fs::remove_file(empty_langs);
+
+    let zero_tokens = write_config("[vision]\nmax_tokens = 0\n");
+    let out = run(&[&fixture("solid.png"), "--config", &zero_tokens]);
+    assert_eq!(code(&out), 2, "{}", stderr_text(&out));
+    let _ = std::fs::remove_file(zero_tokens);
+
+    // Empty OMMA_CONFIG falls back to defaults instead of failing.
+    let out = run_env(
+        &[&fixture("solid.png"), "--json", "--no-ocr"],
+        &[("OMMA_CONFIG", "")],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr_text(&out));
+}
+
+#[test]
+fn grid_cells_match_declared_quantization_bits() {
+    let output = run(&[&fixture("solid.png"), "--json", "--no-ocr"]);
+    assert_eq!(code(&output), 0, "{}", stderr_text(&output));
+    let json = json_of(&output);
+    // solid.png is #cc3311 -> 5-bit quantized is #c83010.
+    assert_eq!(json["grid"]["cells"][0][0], "#c83010");
+}
+
+#[test]
+fn redactions_are_reported_in_text_mode() {
+    let output = run(&[&fixture("text.png"), "--no-ocr", "--redact", "10,10,30,20"]);
+    assert_eq!(code(&output), 0, "{}", stderr_text(&output));
+    let text = stdout_text(&output);
+    assert!(text.contains("redactions: 1 box(es) hidden"), "{text}");
+}

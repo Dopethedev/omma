@@ -19,6 +19,10 @@ pub struct Options {
     pub colors: bool,
     pub ocr: bool,
     pub layout: bool,
+    /// When `layout` is requested exclusively (e.g. `omma img.png --layout`
+    /// without `--no-ocr`), run OCR internally to build layout regions while
+    /// keeping `report.ocr` as `null`.
+    pub layout_ocr: bool,
     pub ask: Option<String>,
     pub region: Option<String>,
     /// Rectangles to paint out before any subsystem reads the pixels.
@@ -38,6 +42,7 @@ impl Default for Options {
             colors: true,
             ocr: true,
             layout: true,
+            layout_ocr: false,
             ask: None,
             region: None,
             redact: Vec::new(),
@@ -79,6 +84,9 @@ pub(crate) struct PreparedInput {
     pub redactions: Vec<RegionMeta>,
     pub warnings: Vec<Warning>,
     pub decode_ms: u64,
+    /// Reused when `redact_auto` ran OCR and found nothing to redact, avoiding
+    /// a duplicate OCR pass over unchanged pixels.
+    pub reused_ocr: Option<ocr::Outcome>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -123,11 +131,32 @@ pub(crate) fn prepare_bytes(
         decoded.image = image;
         decoded.region = Some(region);
     }
+    // Validate explicit redaction boxes up front so malformed specs fail fast
+    // with exit 2 instead of after an expensive auto-redaction OCR pass.
+    if !redact.is_empty() {
+        let (iw, ih) = (decoded.image.width(), decoded.image.height());
+        for spec in redact {
+            let (x, y, width, height) = input::parse_box(spec)?;
+            if width == 0 || height == 0 {
+                return Err(Error::Region {
+                    region: spec.clone(),
+                    reason: "width and height must be greater than 0".to_string(),
+                });
+            }
+            if x >= iw || y >= ih {
+                return Err(Error::Region {
+                    region: spec.clone(),
+                    reason: format!("origin ({x},{y}) lies outside the {iw}x{ih} image"),
+                });
+            }
+        }
+    }
     // Auto-detection needs a local OCR pass first: the words it finds are what
     // gets matched. That pass is local, and the boxes it produces are painted
     // out before anything else reads the pixels.
     let mut specs = redact.to_vec();
     let mut auto_labels: Vec<&'static str> = Vec::new();
+    let mut reused_ocr: Option<ocr::Outcome> = None;
     if redact_auto {
         let width = decoded.image.width();
         let height = decoded.image.height();
@@ -140,6 +169,7 @@ pub(crate) fn prepare_bytes(
         });
         let ocr = preview
             .ocr
+            .as_ref()
             .filter(|ocr| complete && (ocr.text.is_empty() || !ocr.words.is_empty()))
             .ok_or_else(|| {
                 Error::Ocr(
@@ -153,6 +183,10 @@ pub(crate) fn prepare_bytes(
                 candidate.x, candidate.y, candidate.width, candidate.height
             ));
             auto_labels.push(candidate.label);
+        }
+        // Only reuse this OCR result when the pixels remain completely untouched.
+        if specs.is_empty() {
+            reused_ocr = Some(preview);
         }
     }
     let mut redactions = if specs.is_empty() {
@@ -194,6 +228,7 @@ pub(crate) fn prepare_bytes(
         redactions,
         warnings,
         decode_ms,
+        reused_ocr,
     })
 }
 
@@ -211,6 +246,7 @@ fn run_bytes(
         redactions,
         mut warnings,
         decode_ms,
+        reused_ocr,
     } = prepare_bytes(
         source,
         bytes,
@@ -239,9 +275,10 @@ fn run_bytes(
         None
     };
 
-    let ocr_out = if options.ocr {
+    let run_ocr = options.ocr || (options.layout && options.layout_ocr);
+    let ocr_for_layout = if run_ocr {
         let started = Instant::now();
-        let outcome = ocr::analyze(&decoded.image, config);
+        let outcome = reused_ocr.unwrap_or_else(|| ocr::analyze(&decoded.image, config));
         stages.ocr = started.elapsed().as_millis() as u64;
         warnings.extend(outcome.warnings);
         outcome.ocr
@@ -251,12 +288,12 @@ fn run_bytes(
 
     let layout_out = if options.layout {
         let started = Instant::now();
-        let outcome = layout::analyze(ocr_out.as_ref(), config);
+        let outcome = layout::analyze(ocr_for_layout.as_ref(), options.colors, config);
         stages.layout = started.elapsed().as_millis() as u64;
         if let Some(warning) = outcome.warning {
             warnings.push(warning);
         }
-        if ocr_out.is_none() {
+        if ocr_for_layout.is_none() {
             warnings.push(Warning {
                 code: "layout_no_text_regions",
                 message: "layout regions come from OCR; none were produced".to_string(),
@@ -266,6 +303,8 @@ fn run_bytes(
     } else {
         None
     };
+
+    let ocr_out = if options.ocr { ocr_for_layout } else { None };
 
     let vision_out = match &options.ask {
         Some(question) => {

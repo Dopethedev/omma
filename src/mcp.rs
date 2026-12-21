@@ -209,7 +209,7 @@ impl ServerHandler for OmmaServer {
         annotations.read_only_hint = Some(true);
         annotations.destructive_hint = Some(false);
         annotations.idempotent_hint = Some(true);
-        annotations.open_world_hint = Some(false);
+        annotations.open_world_hint = Some(self.config.vision.allow_remote);
 
         let mut analyze = Tool::new(
             "analyze_image",
@@ -228,12 +228,19 @@ impl ServerHandler for OmmaServer {
         );
         compare.annotations = Some(annotations);
 
-        let capabilities = Tool::new(
+        let mut cap_annotations = ToolAnnotations::new();
+        cap_annotations.read_only_hint = Some(true);
+        cap_annotations.destructive_hint = Some(false);
+        cap_annotations.idempotent_hint = Some(true);
+        cap_annotations.open_world_hint = Some(false);
+
+        let mut capabilities = Tool::new(
             "omma_capabilities",
             "Report which processing backends are available (OCR, vision), supported image \
              formats, resource limits and schema version.",
             schema(CAPABILITIES_SCHEMA),
         );
+        capabilities.annotations = Some(cap_annotations);
 
         Ok(ListToolsResult::with_all_items(vec![
             analyze,
@@ -250,7 +257,15 @@ impl ServerHandler for OmmaServer {
         match request.name.as_ref() {
             "analyze_image" => Ok(self.analyze(request.arguments).await?.into()),
             "compare_images" => Ok(self.compare(request.arguments).await?.into()),
-            "omma_capabilities" => Ok(tool_success(self.capabilities()).into()),
+            "omma_capabilities" => {
+                let config = self.config.clone();
+                let value = tokio::task::spawn_blocking(move || build_capabilities(&config))
+                    .await
+                    .map_err(|err| {
+                        ErrorData::internal_error(format!("capabilities task failed: {err}"), None)
+                    })?;
+                Ok(tool_success(value).into())
+            }
             other => Err(ErrorData::invalid_params(
                 format!(
                     "unknown tool {other:?}; available: analyze_image, compare_images, omma_capabilities"
@@ -277,9 +292,12 @@ impl OmmaServer {
         let mut config = self.config.clone();
         if let Some(language) = &params.language {
             let languages = crate::config::split_languages(language);
-            if !languages.is_empty() {
-                config.ocr.languages = languages;
+            if languages.is_empty() {
+                return Ok(tool_error(
+                    "language must contain at least one language code",
+                ));
             }
+            config.ocr.languages = languages;
         }
         if let Some(max_colors) = params.max_colors {
             if !(1..=64).contains(&max_colors) {
@@ -301,9 +319,10 @@ impl OmmaServer {
         }
 
         let options = analysis::Options {
-            colors: params.colors.unwrap_or(true),
-            ocr: params.ocr.unwrap_or(true),
-            layout: params.layout.unwrap_or(true),
+            colors: params.colors.unwrap_or(config.colors.enabled),
+            ocr: params.ocr.unwrap_or(config.ocr.enabled),
+            layout: params.layout.unwrap_or(config.layout.enabled),
+            layout_ocr: false,
             ask,
             region: params.region.clone(),
             redact_auto: params.redact_auto,
@@ -361,9 +380,12 @@ impl OmmaServer {
         let mut config = self.config.clone();
         if let Some(language) = &params.language {
             let languages = crate::config::split_languages(language);
-            if !languages.is_empty() {
-                config.ocr.languages = languages;
+            if languages.is_empty() {
+                return Ok(tool_error(
+                    "language must contain at least one language code",
+                ));
             }
+            config.ocr.languages = languages;
         }
         let ask = params.ask.clone().or_else(|| {
             params
@@ -400,7 +422,7 @@ impl OmmaServer {
         };
 
         let options = DiffOptions {
-            ocr: params.ocr.unwrap_or(true),
+            ocr: params.ocr.unwrap_or(config.ocr.enabled),
             threshold: params.threshold.unwrap_or(diff::DEFAULT_THRESHOLD),
             ask,
             region: params.region,
@@ -431,59 +453,58 @@ impl OmmaServer {
             )),
         }
     }
+}
 
-    fn capabilities(&self) -> serde_json::Value {
-        let config = &self.config;
-        let backend = crate::analysis::ocr::backend();
-        let vision_configured = config.vision.enabled && !config.vision.model.trim().is_empty();
-        serde_json::json!({
-            "tool": { "name": "omma", "version": env!("CARGO_PKG_VERSION") },
-            "schema_version": SCHEMA_VERSION,
-            "image_formats": ["png", "jpeg", "webp", "bmp", "gif", "tiff"],
-            "ocr": {
-                "engine": "tesseract",
-                "enabled": config.ocr.enabled,
-                "available": backend.is_some(),
-                "version": backend.as_ref().and_then(|b| b.version.clone()),
-                "languages": backend.as_ref().map(|b| b.languages.clone()).unwrap_or_default(),
-                "configured_languages": config.ocr.languages,
+fn build_capabilities(config: &Config) -> serde_json::Value {
+    let backend = crate::analysis::ocr::backend();
+    let vision_configured = config.vision.enabled && !config.vision.model.trim().is_empty();
+    serde_json::json!({
+        "tool": { "name": "omma", "version": env!("CARGO_PKG_VERSION") },
+        "schema_version": SCHEMA_VERSION,
+        "image_formats": ["png", "jpeg", "webp", "bmp", "gif", "tiff"],
+        "ocr": {
+            "engine": "tesseract",
+            "enabled": config.ocr.enabled,
+            "available": backend.is_some(),
+            "version": backend.as_ref().and_then(|b| b.version.clone()),
+            "languages": backend.as_ref().map(|b| b.languages.clone()).unwrap_or_default(),
+            "configured_languages": config.ocr.languages,
+        },
+        "colors": {
+            "enabled": config.colors.enabled,
+            "max_colors": config.colors.max_colors,
+            "grid": {
+                "width": config.colors.grid_width,
+                "height": config.colors.grid_height,
+                "quantization_bits": config.colors.quantization_bits,
             },
-            "colors": {
-                "enabled": config.colors.enabled,
-                "max_colors": config.colors.max_colors,
-                "grid": {
-                    "width": config.colors.grid_width,
-                    "height": config.colors.grid_height,
-                    "quantization_bits": config.colors.quantization_bits,
-                },
+        },
+        "layout": { "enabled": config.layout.enabled },
+        "vision": {
+            "provider": crate::vision::PROVIDER,
+            "configured": vision_configured,
+            "endpoint": config.vision.endpoint,
+            "model": if config.vision.model.trim().is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::String(config.vision.model.clone())
             },
-            "layout": { "enabled": config.layout.enabled },
-            "vision": {
-                "provider": crate::vision::PROVIDER,
-                "configured": vision_configured,
-                "endpoint": config.vision.endpoint,
-                "model": if config.vision.model.trim().is_empty() {
-                    serde_json::Value::Null
-                } else {
-                    serde_json::Value::String(config.vision.model.clone())
-                },
-                "remote_allowed": config.vision.allow_remote,
-            },
-            "limits": {
-                "max_file_size_mb": config.general.max_file_size_mb,
-                "max_pixels": config.general.max_pixels,
-                "max_dimension": config.general.max_dimension,
-                "max_alloc_mb": config.general.max_alloc_mb,
-            },
-            "mcp": {
-                "transport": "stdio",
-                "allowed_directories": config.mcp.allowed_directories
-                    .iter()
-                    .map(|path| path.display().to_string())
-                    .collect::<Vec<_>>(),
-            },
-        })
-    }
+            "remote_allowed": config.vision.allow_remote,
+        },
+        "limits": {
+            "max_file_size_mb": config.general.max_file_size_mb,
+            "max_pixels": config.general.max_pixels,
+            "max_dimension": config.general.max_dimension,
+            "max_alloc_mb": config.general.max_alloc_mb,
+        },
+        "mcp": {
+            "transport": "stdio",
+            "allowed_directories": config.mcp.allowed_directories
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>(),
+        },
+    })
 }
 
 fn schema(raw: &str) -> Arc<JsonObject> {

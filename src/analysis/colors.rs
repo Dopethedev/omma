@@ -142,7 +142,7 @@ pub fn analyze(image: &DynamicImage, config: &Config) -> ColorsResult {
         let mut line = Vec::with_capacity(grid_w as usize);
         for column in 0..grid_w {
             let index = (row as usize) * (grid_w as usize) + column as usize;
-            line.push(grid_sample.cells[index].map(hex));
+            line.push(grid_sample.cells[index].map(|rgb| hex(quantize(rgb, bits))));
         }
         rows.push(line);
     }

@@ -78,6 +78,7 @@ Every section and key is optional.
 | `OMMA_MAX_FILE_SIZE_MB` | `general.max_file_size_mb` |
 | `OMMA_MAX_PIXELS` | `general.max_pixels` |
 | `OMMA_MAX_DIMENSION` | `general.max_dimension` |
+| `OMMA_MAX_ALLOC_MB` | `general.max_alloc_mb` |
 | `OMMA_OCR_ENABLED` | `ocr.enabled` |
 | `OMMA_OCR_LANGUAGES` | `ocr.languages` (`eng` or `eng,deu`) |
 | `OMMA_OCR_TIMEOUT_SECONDS` | `ocr.timeout_seconds` |

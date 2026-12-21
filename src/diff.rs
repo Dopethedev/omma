@@ -125,8 +125,12 @@ pub fn run(
 
     if let Some(diff_path) = &options.diff_image {
         let rendered = render_diff_image(&before_rgba, &after_rgba, options.threshold);
-        let bytes =
-            input::encode_png(&DynamicImage::ImageRgba8(rendered)).map_err(Error::Decode)?;
+        let bytes = input::encode_png(&DynamicImage::ImageRgba8(rendered)).map_err(|msg| {
+            Error::Output {
+                path: diff_path.clone(),
+                source: std::io::Error::other(msg),
+            }
+        })?;
         std::fs::write(diff_path, bytes).map_err(|source| Error::Output {
             path: diff_path.clone(),
             source,
@@ -137,14 +141,30 @@ pub fn run(
     let color_started = Instant::now();
     let before_colors = colors::analyze(before_img, config);
     let after_colors = colors::analyze(after_img, config);
+    if let Some(w) = before_colors.warning.clone() {
+        warnings.push(Warning {
+            code: w.code,
+            message: format!("before: {}", w.message),
+        });
+    }
+    if let Some(w) = after_colors.warning.clone() {
+        warnings.push(Warning {
+            code: w.code,
+            message: format!("after: {}", w.message),
+        });
+    }
     let color_diff = compute_color_diff(&before_colors, &after_colors);
     let colors_ms = color_started.elapsed().as_millis() as u64;
 
     // Optional OCR diff.
     let ocr_started = Instant::now();
     let ocr_diff = if options.ocr {
-        let before_ocr = ocr::analyze(before_img, config);
-        let after_ocr = ocr::analyze(after_img, config);
+        let before_ocr = before_prep
+            .reused_ocr
+            .unwrap_or_else(|| ocr::analyze(before_img, config));
+        let after_ocr = after_prep
+            .reused_ocr
+            .unwrap_or_else(|| ocr::analyze(after_img, config));
         for w in before_ocr.warnings {
             warnings.push(Warning {
                 code: w.code,
@@ -173,7 +193,7 @@ pub fn run(
     let vision_started = Instant::now();
     let vision_out = match &options.ask {
         Some(question) => {
-            let composite = build_side_by_side(&before_rgba, &after_rgba);
+            let composite = build_side_by_side(&before_rgba, &after_rgba, config.max_alloc_bytes());
             let framed =
                 format!("Compare the BEFORE image (left) and AFTER image (right). {question}");
             match vision::ask(&composite, &framed, &config.vision) {
@@ -485,8 +505,8 @@ fn extract_changed_regions(
 
 fn avg_hex_in_box(img: &RgbaImage, x: u32, y: u32, width: u32, height: u32) -> Option<String> {
     let (iw, ih) = img.dimensions();
-    let x1 = (x + width).min(iw);
-    let y1 = (y + height).min(ih);
+    let x1 = x.saturating_add(width).min(iw);
+    let y1 = y.saturating_add(height).min(ih);
     if x >= x1 || y >= y1 {
         return None;
     }
@@ -494,10 +514,21 @@ fn avg_hex_in_box(img: &RgbaImage, x: u32, y: u32, width: u32, height: u32) -> O
     let mut count = 0u64;
     for py in y..y1 {
         for px in x..x1 {
-            let [r, g, b, _] = img.get_pixel(px, py).0;
-            sum[0] += u64::from(r);
-            sum[1] += u64::from(g);
-            sum[2] += u64::from(b);
+            let [r, g, b, a] = img.get_pixel(px, py).0;
+            if a < colors::ALPHA_THRESHOLD {
+                continue;
+            }
+            let [cr, cg, cb] = if a == 255 {
+                [r, g, b]
+            } else {
+                let alpha = u32::from(a);
+                let blend =
+                    |c: u8| -> u8 { ((u32::from(c) * alpha + 255 * (255 - alpha)) / 255) as u8 };
+                [blend(r), blend(g), blend(b)]
+            };
+            sum[0] += u64::from(cr);
+            sum[1] += u64::from(cg);
+            sum[2] += u64::from(cb);
             count += 1;
         }
     }
@@ -566,9 +597,10 @@ fn words_in_box(words: &[Word], bbox: &Bbox) -> String {
         })
         .collect();
     matched.sort_by(|a, b| {
-        a.bbox
-            .y
-            .cmp(&b.bbox.y)
+        a.block
+            .cmp(&b.block)
+            .then_with(|| a.paragraph.cmp(&b.paragraph))
+            .then_with(|| a.line.cmp(&b.line))
             .then_with(|| a.bbox.x.cmp(&b.bbox.x))
     });
     matched
@@ -611,16 +643,35 @@ fn compute_ocr_diff(before: &Ocr, after: &Ocr, union_w: u32, union_h: u32) -> Oc
 
 fn diff_lines(before: &[&str], after: &[&str]) -> (Vec<String>, Vec<String>) {
     if before.len() > MAX_LCS_LINES || after.len() > MAX_LCS_LINES {
-        let removed = before
-            .iter()
-            .filter(|line| !after.contains(line))
-            .map(|line| (*line).to_string())
-            .collect();
-        let added = after
-            .iter()
-            .filter(|line| !before.contains(line))
-            .map(|line| (*line).to_string())
-            .collect();
+        use std::collections::HashMap;
+        let mut after_counts: HashMap<&str, usize> = HashMap::new();
+        for &line in after {
+            *after_counts.entry(line).or_insert(0) += 1;
+        }
+        let mut removed = Vec::new();
+        for &line in before {
+            if let Some(count) = after_counts.get_mut(line)
+                && *count > 0
+            {
+                *count -= 1;
+            } else {
+                removed.push(line.to_string());
+            }
+        }
+        let mut before_counts: HashMap<&str, usize> = HashMap::new();
+        for &line in before {
+            *before_counts.entry(line).or_insert(0) += 1;
+        }
+        let mut added = Vec::new();
+        for &line in after {
+            if let Some(count) = before_counts.get_mut(line)
+                && *count > 0
+            {
+                *count -= 1;
+            } else {
+                added.push(line.to_string());
+            }
+        }
         return (removed, added);
     }
 
@@ -693,10 +744,18 @@ fn diff_blocks(
             matched_after[ai] = true;
             if best_dist > 4 {
                 let a = &after[ai];
+                let bbox = ocr::bbox(
+                    a.bbox.x,
+                    a.bbox.y,
+                    a.bbox.width,
+                    a.bbox.height,
+                    union_w,
+                    union_h,
+                );
                 changes.push(OcrBlockChange {
                     status: "moved",
-                    position: position_of(&a.bbox),
-                    bbox: a.bbox.clone(),
+                    position: position_of(&bbox),
+                    bbox,
                     before_text: Some(b.text.clone()),
                     after_text: Some(a.text.clone()),
                 });
@@ -740,13 +799,21 @@ fn diff_blocks(
         }
     }
 
-    // 3. Remaining removed / added blocks.
+    // 3. Remaining removed / added blocks (normalized to the union frame).
     for (bi, b) in before.iter().enumerate() {
         if !matched_before[bi] {
+            let bbox = ocr::bbox(
+                b.bbox.x,
+                b.bbox.y,
+                b.bbox.width,
+                b.bbox.height,
+                union_w,
+                union_h,
+            );
             changes.push(OcrBlockChange {
                 status: "removed",
-                position: position_of(&b.bbox),
-                bbox: b.bbox.clone(),
+                position: position_of(&bbox),
+                bbox,
                 before_text: Some(b.text.clone()),
                 after_text: None,
             });
@@ -754,10 +821,18 @@ fn diff_blocks(
     }
     for (ai, a) in after.iter().enumerate() {
         if !matched_after[ai] {
+            let bbox = ocr::bbox(
+                a.bbox.x,
+                a.bbox.y,
+                a.bbox.width,
+                a.bbox.height,
+                union_w,
+                union_h,
+            );
             changes.push(OcrBlockChange {
                 status: "added",
-                position: position_of(&a.bbox),
-                bbox: a.bbox.clone(),
+                position: position_of(&bbox),
+                bbox,
                 before_text: None,
                 after_text: Some(a.text.clone()),
             });
@@ -828,15 +903,44 @@ pub fn render_diff_image(before: &RgbaImage, after: &RgbaImage, threshold: f64) 
     out
 }
 
-fn build_side_by_side(before: &RgbaImage, after: &RgbaImage) -> DynamicImage {
+fn build_side_by_side(before: &RgbaImage, after: &RgbaImage, max_alloc_bytes: u64) -> DynamicImage {
+    let divider = 4u32;
+    let (mut b_img, mut a_img) = (None::<RgbaImage>, None::<RgbaImage>);
     let (bw, bh) = before.dimensions();
     let (aw, ah) = after.dimensions();
-    let divider = 4u32;
+    let needed = u64::from(bw)
+        .saturating_add(u64::from(divider))
+        .saturating_add(u64::from(aw))
+        .saturating_mul(u64::from(bh.max(ah)))
+        .saturating_mul(4);
+    if needed > max_alloc_bytes && needed > 0 {
+        let scale = (max_alloc_bytes as f64 / needed as f64).sqrt().min(1.0);
+        let nbw = ((bw as f64 * scale).floor() as u32).max(1);
+        let nbh = ((bh as f64 * scale).floor() as u32).max(1);
+        let naw = ((aw as f64 * scale).floor() as u32).max(1);
+        let nah = ((ah as f64 * scale).floor() as u32).max(1);
+        b_img = Some(image::imageops::resize(
+            before,
+            nbw,
+            nbh,
+            image::imageops::FilterType::Triangle,
+        ));
+        a_img = Some(image::imageops::resize(
+            after,
+            naw,
+            nah,
+            image::imageops::FilterType::Triangle,
+        ));
+    }
+    let before = b_img.as_ref().unwrap_or(before);
+    let after = a_img.as_ref().unwrap_or(after);
+    let (bw, bh) = before.dimensions();
+    let (aw, ah) = after.dimensions();
     let total_w = bw.saturating_add(divider).saturating_add(aw);
     let total_h = bh.max(ah);
     let mut canvas = RgbaImage::from_pixel(total_w, total_h, Rgba([48, 48, 48, 255]));
     image::imageops::replace(&mut canvas, before, 0, 0);
-    image::imageops::replace(&mut canvas, after, i64::from(bw + divider), 0);
+    image::imageops::replace(&mut canvas, after, i64::from(bw.saturating_add(divider)), 0);
     DynamicImage::ImageRgba8(canvas)
 }
 
@@ -890,5 +994,49 @@ mod tests {
         );
         assert_eq!(removed, vec!["Save"]);
         assert_eq!(added, vec!["Error!"]);
+    }
+
+    #[test]
+    fn words_in_box_preserves_reading_order_across_minor_y_jitter() {
+        let make = |text: &str, x: u32, y: u32| Word {
+            text: text.to_string(),
+            confidence: 95.0,
+            bbox: ocr::bbox(x, y, 20, 12, 200, 100),
+            block: 1,
+            paragraph: 1,
+            line: 1,
+        };
+        let words = vec![
+            make("The", 10, 20),
+            make("cat", 40, 23),
+            make("jumped", 70, 21),
+        ];
+        let region = ocr::bbox(0, 0, 200, 100, 200, 100);
+        assert_eq!(words_in_box(&words, &region), "The cat jumped");
+    }
+
+    #[test]
+    fn avg_hex_in_box_ignores_fully_transparent_pixels() {
+        let mut img = RgbaImage::from_pixel(10, 10, Rgba([0, 0, 0, 0]));
+        for x in 0..5 {
+            img.put_pixel(x, 0, Rgba([200, 40, 20, 255]));
+        }
+        assert_eq!(
+            avg_hex_in_box(&img, 0, 0, 10, 10).as_deref(),
+            Some("#c82814")
+        );
+        let all_clear = RgbaImage::from_pixel(4, 4, Rgba([0, 0, 0, 0]));
+        assert_eq!(avg_hex_in_box(&all_clear, 0, 0, 4, 4), None);
+    }
+
+    #[test]
+    fn large_line_diff_fallback_tracks_duplicate_line_counts() {
+        let mut before = vec!["OK"; MAX_LCS_LINES + 5];
+        let after = vec!["OK"; MAX_LCS_LINES + 2];
+        before.push("OnlyBefore");
+        let (removed, added) = diff_lines(&before, &after);
+        assert_eq!(removed.iter().filter(|l| l.as_str() == "OK").count(), 3);
+        assert!(removed.contains(&"OnlyBefore".to_string()));
+        assert!(added.is_empty());
     }
 }

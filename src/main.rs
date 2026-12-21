@@ -70,11 +70,13 @@ fn analyze(args: AnalyzeArgs) -> Result<i32> {
         colors: selection.colors,
         ocr: selection.ocr,
         layout: selection.layout,
+        layout_ocr: selection.explicit && selection.layout && !selection.ocr && !args.no_ocr,
         ask: question,
         region: args.region.clone(),
         redact: args.redact.clone(),
         redact_auto: args.redact_auto,
-        allowed_directories: config.mcp.allowed_directories.clone(),
+        // `[mcp] allowed_directories` sandboxes MCP clients, not local CLI runs.
+        allowed_directories: Vec::new(),
         declared_mime: None,
     };
 
@@ -123,7 +125,7 @@ fn run_diff(args: DiffArgs) -> Result<i32> {
         region: args.region.clone(),
         redact: args.redact.clone(),
         redact_auto: args.redact_auto,
-        allowed_directories: config.mcp.allowed_directories.clone(),
+        allowed_directories: Vec::new(),
         diff_image: args.diff_image.clone(),
     };
 
@@ -141,17 +143,29 @@ fn run_diff(args: DiffArgs) -> Result<i32> {
 }
 
 fn write_output(rendered: &str, output: Option<&Path>) -> Result<()> {
+    use std::io::Write;
     match output {
         Some(path) => std::fs::write(path, rendered.as_bytes()).map_err(|source| Error::Output {
             path: path.to_path_buf(),
             source,
         }),
         None => {
-            print!("{rendered}");
-            if !rendered.ends_with('\n') {
-                println!();
+            let mut stdout = std::io::stdout().lock();
+            let write = stdout.write_all(rendered.as_bytes()).and_then(|()| {
+                if !rendered.ends_with('\n') {
+                    stdout.write_all(b"\n")
+                } else {
+                    Ok(())
+                }
+            });
+            match write {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+                Err(source) => Err(Error::Output {
+                    path: std::path::PathBuf::from("stdout"),
+                    source,
+                }),
             }
-            Ok(())
         }
     }
 }

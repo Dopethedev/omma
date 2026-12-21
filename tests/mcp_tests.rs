@@ -551,3 +551,112 @@ fn compare_images_enforces_allowed_directories() {
     let _ = std::fs::remove_dir_all(allowed);
     let _ = std::fs::remove_file(config);
 }
+
+#[test]
+fn allowed_directories_does_not_leak_existence_or_size_outside_roots() {
+    let allowed = temp_path("mcp-no-oracle-root");
+    std::fs::create_dir_all(&allowed).expect("mkdir");
+    let allowed_toml = allowed.to_string_lossy().replace('\\', "/");
+    let config = write_config(&format!(
+        "[general]\nmax_file_size_mb = 1\n[mcp]\nallowed_directories = [\"{allowed_toml}\"]\n"
+    ));
+
+    // Create an oversized file outside the allowed root (> 1 MiB).
+    let outside_big = temp_path("outside-big.png");
+    std::fs::write(&outside_big, vec![0u8; 1_500_000]).expect("write big");
+
+    let mut session = Session::start(&["--config", &config]);
+    session.initialize();
+
+    let missing_outside = session.call(
+        2,
+        "analyze_image",
+        json!({ "image_path": "/definitely/outside/missing.png" }),
+    );
+    assert_eq!(missing_outside["result"]["isError"], true);
+    let msg = missing_outside["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        msg.contains("outside the allowed directories"),
+        "must not leak NotFound outside roots: {msg}"
+    );
+
+    let big_outside = session.call(
+        3,
+        "analyze_image",
+        json!({ "image_path": outside_big.to_string_lossy() }),
+    );
+    assert_eq!(big_outside["result"]["isError"], true);
+    let msg = big_outside["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        msg.contains("outside the allowed directories"),
+        "must not leak TooLarge outside roots: {msg}"
+    );
+
+    let _ = std::fs::remove_file(outside_big);
+    let _ = std::fs::remove_dir_all(allowed);
+    let _ = std::fs::remove_file(config);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_is_rejected_without_hanging() {
+    let fifo = temp_path("test.fifo");
+    let status = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
+    assert!(status.success());
+
+    let mut session = Session::start(&[]);
+    session.initialize();
+    let response = session.call(
+        2,
+        "analyze_image",
+        json!({ "image_path": fifo.to_string_lossy() }),
+    );
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    let msg = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(msg.contains("not a regular file"), "{msg}");
+
+    let _ = std::fs::remove_file(fifo);
+}
+
+#[test]
+fn mcp_respects_config_subsystem_defaults_and_annotations() {
+    let config = write_config("[ocr]\nenabled = false\n[vision]\nallow_remote = true\n");
+    let mut session = Session::start(&["--config", &config]);
+    session.initialize();
+
+    session.send(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }));
+    let list = session.response(2);
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let analyze_tool = tools.iter().find(|t| t["name"] == "analyze_image").unwrap();
+    assert_eq!(analyze_tool["annotations"]["openWorldHint"], true);
+    let caps_tool = tools
+        .iter()
+        .find(|t| t["name"] == "omma_capabilities")
+        .unwrap();
+    assert_eq!(caps_tool["annotations"]["readOnlyHint"], true);
+
+    let report_resp = session.call(
+        3,
+        "analyze_image",
+        json!({ "image_path": fixture("text.png") }),
+    );
+    assert_eq!(report_resp["result"]["isError"], false, "{report_resp}");
+    let report = content_json(&report_resp);
+    assert!(
+        report["ocr"].is_null(),
+        "MCP analyze_image must respect [ocr] enabled = false"
+    );
+
+    let bad_lang = session.call(
+        4,
+        "analyze_image",
+        json!({ "image_path": fixture("solid.png"), "language": "   " }),
+    );
+    assert_eq!(bad_lang["result"]["isError"], true, "{bad_lang}");
+
+    let _ = std::fs::remove_file(config);
+}
