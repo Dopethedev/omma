@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use image::{DynamicImage, GenericImageView, Rgba, RgbaImage};
 
-use crate::analysis::{self, PreparedInput, colors, layout, ocr};
-use crate::config::Config;
+use crate::analysis::{self, PreparedInput, colors, layout, ocr, perceptual};
+use crate::config::{Config, VisionDiffMode};
 use crate::error::{Error, Result};
 use crate::input;
 use crate::report::{
@@ -40,6 +40,7 @@ pub struct DiffOptions {
     pub redact_auto: bool,
     pub allowed_directories: Vec<PathBuf>,
     pub diff_image: Option<PathBuf>,
+    pub vision_mode: Option<VisionDiffMode>,
 }
 
 impl Default for DiffOptions {
@@ -53,6 +54,7 @@ impl Default for DiffOptions {
             redact_auto: false,
             allowed_directories: Vec::new(),
             diff_image: None,
+            vision_mode: None,
         }
     }
 }
@@ -112,12 +114,14 @@ pub fn run(
     let union_w = bw.max(aw);
     let union_h = bh.max(ah);
 
-    // Pixel diff & changed bounding boxes.
+    // Pixel diff, perceptual similarity & changed bounding boxes.
     let pixel_started = Instant::now();
     let before_rgba = before_img.to_rgba8();
     let after_rgba = after_img.to_rgba8();
+    let phash_distance =
+        perceptual::hamming_distance(&before_prep.meta.phash, &after_prep.meta.phash);
     let (mut pixel_diff, region_warning) =
-        compute_pixel_diff(&before_rgba, &after_rgba, options.threshold);
+        compute_pixel_diff(&before_rgba, &after_rgba, options.threshold, phash_distance);
     if let Some(warning) = region_warning {
         warnings.push(warning);
     }
@@ -189,14 +193,28 @@ pub fn run(
     };
     let ocr_ms = ocr_started.elapsed().as_millis() as u64;
 
-    // Optional vision diff via side-by-side composite.
+    // Optional vision diff (side-by-side composite or separate full-res images).
     let vision_started = Instant::now();
+    let vision_mode = options.vision_mode.unwrap_or(config.vision.diff_mode);
     let vision_out = match &options.ask {
         Some(question) => {
-            let composite = build_side_by_side(&before_rgba, &after_rgba, config.max_alloc_bytes());
-            let framed =
-                format!("Compare the BEFORE image (left) and AFTER image (right). {question}");
-            match vision::ask(&composite, &framed, &config.vision) {
+            let result = match vision_mode {
+                VisionDiffMode::SideBySide => {
+                    let composite =
+                        build_side_by_side(&before_rgba, &after_rgba, config.max_alloc_bytes());
+                    let framed = format!(
+                        "Compare the BEFORE image (left) and AFTER image (right). {question}"
+                    );
+                    vision::ask(&composite, &framed, &config.vision)
+                }
+                VisionDiffMode::Separate => {
+                    let framed = format!(
+                        "Compare the BEFORE image (first) and AFTER image (second). {question}"
+                    );
+                    vision::ask_many(&[before_img, after_img], &framed, &config.vision)
+                }
+            };
+            match result {
                 Ok(mut out) => {
                     out.duration_ms = vision_started.elapsed().as_millis() as u64;
                     Some(out)
@@ -316,6 +334,7 @@ fn compute_pixel_diff(
     before: &RgbaImage,
     after: &RgbaImage,
     threshold: f64,
+    phash_distance: u32,
 ) -> (PixelDiff, Option<Warning>) {
     let (bw, bh) = before.dimensions();
     let (aw, ah) = after.dimensions();
@@ -372,6 +391,8 @@ fn compute_pixel_diff(
         round4(changed_pixels as f64 * 100.0 / total_pixels as f64)
     };
 
+    let ssim = perceptual::ssim(before, after);
+
     (
         PixelDiff {
             threshold: round4(threshold),
@@ -379,6 +400,8 @@ fn compute_pixel_diff(
             total_pixels,
             changed_percentage,
             rmse,
+            ssim,
+            phash_distance,
             changed_regions,
         },
         warning,
@@ -956,11 +979,13 @@ mod tests {
     fn identical_images_report_zero_changed_pixels() {
         let a = RgbaImage::from_pixel(32, 32, Rgba([10, 20, 30, 255]));
         let b = a.clone();
-        let (diff, warn) = compute_pixel_diff(&a, &b, 0.0);
+        let (diff, warn) = compute_pixel_diff(&a, &b, 0.0, 0);
         assert!(warn.is_none());
         assert_eq!(diff.changed_pixels, 0);
         assert_eq!(diff.changed_percentage, 0.0);
         assert_eq!(diff.rmse, 0.0);
+        assert!((diff.ssim - 1.0).abs() < 1e-6);
+        assert_eq!(diff.phash_distance, 0);
         assert!(diff.changed_regions.is_empty());
     }
 
@@ -973,7 +998,7 @@ mod tests {
                 b.put_pixel(x, y, Rgba([220, 30, 30, 255]));
             }
         }
-        let (diff, _) = compute_pixel_diff(&a, &b, 0.04);
+        let (diff, _) = compute_pixel_diff(&a, &b, 0.04, 5);
         assert_eq!(diff.changed_pixels, 160);
         assert_eq!(diff.changed_regions.len(), 1);
         let region = &diff.changed_regions[0];

@@ -61,6 +61,7 @@ fn analyze(args: AnalyzeArgs) -> Result<i32> {
     config.validate(used.as_deref())?;
 
     let format = args.format(config.general.default_format)?;
+    let detail = args.detail(config.general.default_detail)?;
     let selection = args.selection(&config)?;
     let image = args.image.clone().ok_or_else(|| {
         Error::Usage("no image given; usage: omma IMAGE | omma analyze IMAGE".to_string())
@@ -78,6 +79,7 @@ fn analyze(args: AnalyzeArgs) -> Result<i32> {
         // `[mcp] allowed_directories` sandboxes MCP clients, not local CLI runs.
         allowed_directories: Vec::new(),
         declared_mime: None,
+        detail,
     };
 
     let report = analysis::run(&image, &config, &options)?;
@@ -117,6 +119,7 @@ fn run_diff(args: DiffArgs) -> Result<i32> {
     config.validate(used.as_deref())?;
 
     let format = args.format(config.general.default_format)?;
+    let vision_mode = args.vision_mode()?;
     let (ocr, explicit_ocr) = args.ocr_enabled(&config)?;
     let options = DiffOptions {
         ocr,
@@ -127,6 +130,7 @@ fn run_diff(args: DiffArgs) -> Result<i32> {
         redact_auto: args.redact_auto,
         allowed_directories: Vec::new(),
         diff_image: args.diff_image.clone(),
+        vision_mode,
     };
 
     let report = diff::run_paths(&args.before, &args.after, &config, &options)?;

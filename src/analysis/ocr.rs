@@ -118,104 +118,134 @@ pub fn analyze(image: &DynamicImage, config: &Config) -> Outcome {
         score: f64,
         char_count: usize,
         psm: u32,
+        inverted: bool,
         text: String,
         structure: Structure,
     }
 
-    let mut best: Option<PassResult> = None;
-    for psm in PSM_PASSES {
-        let psm_arg = psm.to_string();
-        let args = [
-            "stdin",
-            "stdout",
-            "--psm",
-            psm_arg.as_str(),
-            "-l",
-            languages.as_str(),
-            "tsv",
-        ];
-        match run(&backend.path, &args, &prepared, timeout) {
-            Ok(Run::TimedOut) => {
-                warnings.push(warn(
-                    "ocr_timeout",
-                    format!(
-                        "tesseract pass --psm {psm} exceeded {}s",
-                        config.ocr.timeout_seconds
-                    ),
-                ));
-            }
-            Ok(Run::Done {
-                status,
-                stdout,
-                stderr,
-            }) => {
-                if !status {
+    let run_passes = |png: &[u8],
+                      inverted: bool,
+                      best: &mut Option<PassResult>,
+                      warnings: &mut Vec<Warning>|
+     -> Result<(), ()> {
+        for psm in PSM_PASSES {
+            let psm_arg = psm.to_string();
+            let args = [
+                "stdin",
+                "stdout",
+                "--psm",
+                psm_arg.as_str(),
+                "-l",
+                languages.as_str(),
+                "tsv",
+            ];
+            match run(&backend.path, &args, png, timeout) {
+                Ok(Run::TimedOut) => {
                     warnings.push(warn(
-                        "ocr_failed",
+                        "ocr_timeout",
                         format!(
-                            "tesseract pass --psm {psm} exited with failure: {}",
-                            first_line(&stderr)
+                            "tesseract pass --psm {psm} exceeded {}s",
+                            config.ocr.timeout_seconds
                         ),
                     ));
-                    continue;
                 }
-                let raw_rows = parse_tsv(&String::from_utf8_lossy(&stdout));
-                let rows = match upscaled {
-                    Some(factor) if factor > 1 => {
-                        rescale_rows(&raw_rows, factor, image.width(), image.height())
+                Ok(Run::Done {
+                    status,
+                    stdout,
+                    stderr,
+                }) => {
+                    if !status {
+                        warnings.push(warn(
+                            "ocr_failed",
+                            format!(
+                                "tesseract pass --psm {psm} exited with failure: {}",
+                                first_line(&stderr)
+                            ),
+                        ));
+                        continue;
                     }
-                    _ => raw_rows,
-                };
-                let structure = Structure::build(&rows, image.width(), image.height());
-                let text = normalize_text(
-                    &structure
-                        .lines
+                    let raw_rows = parse_tsv(&String::from_utf8_lossy(&stdout));
+                    let rows = match upscaled {
+                        Some(factor) if factor > 1 => {
+                            rescale_rows(&raw_rows, factor, image.width(), image.height())
+                        }
+                        _ => raw_rows,
+                    };
+                    let structure = Structure::build(&rows, image.width(), image.height());
+                    let text = normalize_text(
+                        &structure
+                            .lines
+                            .iter()
+                            .map(|line| line.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    );
+                    let char_count = text.chars().count();
+                    let score: f64 = structure
+                        .words
                         .iter()
-                        .map(|line| line.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                );
-                let char_count = text.chars().count();
-                let score: f64 = structure
-                    .words
-                    .iter()
-                    .map(|word| {
-                        word.text.chars().count() as f64 * (word.confidence.max(0.0) / 100.0)
-                    })
-                    .sum();
-                let is_better = match &best {
-                    None => true,
-                    Some(current) => {
-                        score > current.score
-                            || ((score - current.score).abs() < f64::EPSILON
-                                && char_count > current.char_count)
+                        .map(|word| {
+                            word.text.chars().count() as f64 * (word.confidence.max(0.0) / 100.0)
+                        })
+                        .sum();
+                    let is_better = match best.as_ref() {
+                        None => true,
+                        Some(current) => {
+                            score > current.score
+                                || ((score - current.score).abs() < f64::EPSILON
+                                    && char_count > current.char_count)
+                        }
+                    };
+                    if is_better {
+                        *best = Some(PassResult {
+                            score,
+                            char_count,
+                            psm,
+                            inverted,
+                            text,
+                            structure,
+                        });
                     }
-                };
-                if is_better {
-                    best = Some(PassResult {
-                        score,
-                        char_count,
-                        psm,
-                        text,
-                        structure,
-                    });
                 }
-            }
-            Err(err) => {
-                warnings.push(warn(
-                    "ocr_failed",
-                    format!("cannot run {}: {err}", backend.path.display()),
-                ));
-                return Outcome {
-                    ocr: None,
-                    warnings,
-                };
+                Err(err) => {
+                    warnings.push(warn(
+                        "ocr_failed",
+                        format!("cannot run {}: {err}", backend.path.display()),
+                    ));
+                    return Err(());
+                }
             }
         }
+        Ok(())
+    };
+
+    let mut best: Option<PassResult> = None;
+    if run_passes(&prepared, false, &mut best, &mut warnings).is_err() {
+        return Outcome {
+            ocr: None,
+            warnings,
+        };
+    }
+
+    // Dark-mode auto-inversion: Tesseract often struggles on light text over
+    // dark backgrounds (IDEs, terminals, dark UIs). When the frame is dark and
+    // the initial pass found nothing or scored below 80% confidence, also try
+    // an inverted greyscale pass and keep whichever scores higher.
+    let needs_dark_retry = config.ocr.auto_invert_dark
+        && best.as_ref().is_some_and(|pass| {
+            pass.structure.words.is_empty()
+                || pass.structure.mean_confidence().is_some_and(|c| c < 80.0)
+        })
+        && sample_mean_luma(image) < 0.42;
+
+    if needs_dark_retry && let Ok(inverted_png) = prepare_inverted(image, config) {
+        let mut inverted_warnings = Vec::new();
+        let _ = run_passes(&inverted_png, true, &mut best, &mut inverted_warnings);
     }
 
     let Some(PassResult {
         psm,
+        inverted,
         text,
         structure,
         ..
@@ -254,6 +284,7 @@ pub fn analyze(image: &DynamicImage, config: &Config) -> Outcome {
             language: languages,
             psm,
             upscaled,
+            inverted: inverted.then_some(true),
             text,
             confidence,
             words: structure.words,
@@ -307,6 +338,34 @@ fn prepare(image: &DynamicImage, config: &Config) -> Result<(Vec<u8>, Option<u32
         return Ok((encoded, Some(factor)));
     }
     Ok((encode_png(image)?, None))
+}
+
+/// Fast strided luma average (0.0–1.0) to detect dark-background screenshots.
+fn sample_mean_luma(image: &DynamicImage) -> f64 {
+    let thumb = image.resize_exact(32, 32, FilterType::Nearest).to_luma8();
+    let sum: u64 = thumb.pixels().map(|p| u64::from(p.0[0])).sum();
+    sum as f64 / (32.0 * 32.0 * 255.0)
+}
+
+/// Invert a greyscale copy of `image` (matching the upscaling rules of `prepare`)
+/// so dark-mode screenshots become dark-text-on-light-background for Tesseract.
+fn prepare_inverted(image: &DynamicImage, config: &Config) -> Result<Vec<u8>, String> {
+    let small = image.height() < config.ocr.small_crop_height;
+    let factor = config.ocr.upscale_factor;
+    let scaled_width = image.width().saturating_mul(factor);
+    let mut luma =
+        if config.ocr.upscale_small_crops && small && factor > 1 && scaled_width <= MAX_OCR_WIDTH {
+            let height = image.height().saturating_mul(factor).max(1);
+            image
+                .resize_exact(scaled_width.max(1), height, FilterType::Lanczos3)
+                .to_luma8()
+        } else {
+            image.to_luma8()
+        };
+    for pixel in luma.pixels_mut() {
+        pixel.0[0] = 255 - pixel.0[0];
+    }
+    encode_png(&DynamicImage::ImageLuma8(luma))
 }
 
 fn encode_png(image: &DynamicImage) -> Result<Vec<u8>, String> {

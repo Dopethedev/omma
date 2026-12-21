@@ -153,6 +153,7 @@ pub fn analyze(image: &DynamicImage, config: &Config) -> ColorsResult {
         sampling: METHOD.to_string(),
         samples: u64::from(grid_w) * u64::from(grid_h),
         cells: rows,
+        rle: None,
     };
 
     ColorsResult {

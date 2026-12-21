@@ -75,6 +75,7 @@ Every section and key is optional.
 |---|---|
 | `OMMA_CONFIG` | configuration file path |
 | `OMMA_FORMAT` | `general.default_format` |
+| `OMMA_DETAIL` | `general.default_detail` (`full`, `standard`, `summary`) |
 | `OMMA_MAX_FILE_SIZE_MB` | `general.max_file_size_mb` |
 | `OMMA_MAX_PIXELS` | `general.max_pixels` |
 | `OMMA_MAX_DIMENSION` | `general.max_dimension` |
@@ -83,6 +84,7 @@ Every section and key is optional.
 | `OMMA_OCR_LANGUAGES` | `ocr.languages` (`eng` or `eng,deu`) |
 | `OMMA_OCR_TIMEOUT_SECONDS` | `ocr.timeout_seconds` |
 | `OMMA_OCR_MIN_CONFIDENCE` | `ocr.min_confidence` |
+| `OMMA_OCR_AUTO_INVERT` | `ocr.auto_invert_dark` |
 | `OMMA_COLORS_ENABLED` | `colors.enabled` |
 | `OMMA_MAX_COLORS` | `colors.max_colors` |
 | `OMMA_LAYOUT_ENABLED` | `layout.enabled` |
@@ -95,6 +97,7 @@ Every section and key is optional.
 | `OMMA_VISION_REASONING_EFFORT` | `vision.reasoning_effort` |
 | `OMMA_VISION_MAX_DIMENSION` | `vision.max_image_dimension` |
 | `OMMA_VISION_MAX_REQUEST_MB` | `vision.max_request_mb` |
+| `OMMA_VISION_DIFF_MODE` | `vision.diff_mode` (`side-by-side` or `separate`) |
 | `OMMA_VISION_API_KEY` | `vision.api_key` |
 | `OMMA_VISION_ALLOW_REMOTE` | `vision.allow_remote` |
 | `OMMA_LOG_LEVEL` | `logging.level` |

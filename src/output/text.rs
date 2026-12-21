@@ -39,10 +39,14 @@ pub fn render(report: &Report) -> String {
         Some(false) => "",
         None => "",
     };
+    let oriented = image
+        .orientation
+        .map(|o| format!(", exif orientation {o} applied"))
+        .unwrap_or_default();
     let _ = writeln!(
         out,
-        "{} pixels, {}{}{}",
-        image.pixel_count, image.color_type, alpha, animated
+        "{} pixels, {}{}{}{}, dhash {}",
+        image.pixel_count, image.color_type, alpha, animated, oriented, image.phash
     );
     if let Some(region) = &report.region {
         let _ = writeln!(
@@ -75,13 +79,19 @@ pub fn render(report: &Report) -> String {
                 .upscaled
                 .map(|factor| format!(", upscaled {factor}x"))
                 .unwrap_or_default();
+            let inverted = if ocr.inverted == Some(true) {
+                ", dark-mode inverted"
+            } else {
+                ""
+            };
             let _ = writeln!(
                 out,
-                "\n== text (OCR [untrusted], {}, psm {}{}{})",
+                "\n== text (OCR [untrusted], {}, psm {}{}{}{})",
                 safe(&ocr.language),
                 ocr.psm,
                 confidence,
-                upscaled
+                upscaled,
+                inverted
             );
             if ocr.text.is_empty() {
                 let _ = writeln!(out, "(no text found)");
@@ -122,28 +132,42 @@ pub fn render(report: &Report) -> String {
 
     match &report.grid {
         Some(grid) => {
-            // The terminal gets every Nth cell of the same measured grid so a
-            // 64-wide or tall map stays readable; JSON carries every cell.
-            let stride_x = grid.width.div_ceil(16).max(1) as usize;
-            let stride_y = grid.height.div_ceil(16).max(1) as usize;
-            let stride_desc = if stride_x == stride_y {
-                format!("every {stride_x}. cell")
+            if let Some(rle) = &grid.rle {
+                let _ = writeln!(
+                    out,
+                    "\ncolour grid {}x{} (RLE compressed, {} rows)",
+                    grid.width,
+                    grid.height,
+                    rle.len()
+                );
+                let stride_y = rle.len().div_ceil(16).max(1);
+                for row in rle.iter().step_by(stride_y) {
+                    let _ = writeln!(out, "  {row}");
+                }
             } else {
-                format!("every {stride_x}. col / {stride_y}. row")
-            };
-            let _ = writeln!(
-                out,
-                "\ncolour grid {}x{} (hex per cell, {stride_desc} left → right, top → bottom; \
-                 JSON carries all {}x{})",
-                grid.width, grid.height, grid.width, grid.height
-            );
-            for row in grid.cells.iter().step_by(stride_y) {
-                let line: Vec<&str> = row
-                    .iter()
-                    .step_by(stride_x)
-                    .map(|cell| cell.as_deref().unwrap_or("-------"))
-                    .collect();
-                let _ = writeln!(out, "{}", line.join(" "));
+                // The terminal gets every Nth cell of the same measured grid so a
+                // 64-wide or tall map stays readable; JSON carries every cell.
+                let stride_x = grid.width.div_ceil(16).max(1) as usize;
+                let stride_y = grid.height.div_ceil(16).max(1) as usize;
+                let stride_desc = if stride_x == stride_y {
+                    format!("every {stride_x}. cell")
+                } else {
+                    format!("every {stride_x}. col / {stride_y}. row")
+                };
+                let _ = writeln!(
+                    out,
+                    "\ncolour grid {}x{} (hex per cell, {stride_desc} left → right, top → bottom; \
+                     JSON carries all {}x{})",
+                    grid.width, grid.height, grid.width, grid.height
+                );
+                for row in grid.cells.iter().step_by(stride_y) {
+                    let line: Vec<&str> = row
+                        .iter()
+                        .step_by(stride_x)
+                        .map(|cell| cell.as_deref().unwrap_or("-------"))
+                        .collect();
+                    let _ = writeln!(out, "{}", line.join(" "));
+                }
             }
         }
         None => {
@@ -170,6 +194,38 @@ pub fn render(report: &Report) -> String {
                 region.bbox.width,
                 region.bbox.height,
                 safe(&region.content)
+            );
+        }
+        if let Some(canvas) = &layout.spatial_text {
+            let _ = writeln!(out, "\n== spatial text layout [untrusted]");
+            let _ = writeln!(out, "{}", safe(canvas));
+        }
+        for (idx, table) in layout.tables.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "\n== table #{} [untrusted] [{},{} {}x{}]",
+                idx + 1,
+                table.bbox.x,
+                table.bbox.y,
+                table.bbox.width,
+                table.bbox.height
+            );
+            let _ = writeln!(out, "{}", safe(&table.markdown));
+        }
+    }
+
+    if !report.qr_codes.is_empty() {
+        let _ = writeln!(out, "\n== qr codes [untrusted] ({})", report.qr_codes.len());
+        for (idx, qr) in report.qr_codes.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "  #{} [{},{} {}x{}] {}",
+                idx + 1,
+                qr.bbox.x,
+                qr.bbox.y,
+                qr.bbox.width,
+                qr.bbox.height,
+                safe(&qr.data)
             );
         }
     }
@@ -268,8 +324,13 @@ pub fn render_diff(report: &DiffReport) -> String {
     );
     let _ = writeln!(
         out,
-        "  changed: {}/{} pixels ({:.2}%)  rmse {:.4}",
-        pd.changed_pixels, pd.total_pixels, pd.changed_percentage, pd.rmse
+        "  changed: {}/{} pixels ({:.2}%)  rmse {:.4}  ssim {:.4}  dhash_dist {}",
+        pd.changed_pixels,
+        pd.total_pixels,
+        pd.changed_percentage,
+        pd.rmse,
+        pd.ssim,
+        pd.phash_distance
     );
     if pd.changed_regions.is_empty() {
         let _ = writeln!(out, "  changed regions: none");

@@ -151,6 +151,22 @@ pub fn ask(
     question: &str,
     vision: &Vision,
 ) -> std::result::Result<VisionOut, VisionError> {
+    ask_many(&[image], question, vision)
+}
+
+/// Ask the configured endpoint one question about one or more images (sent as
+/// separate `image_url` entries in the user message, preserving full resolution
+/// for multi-image comparisons).
+pub fn ask_many(
+    images: &[&DynamicImage],
+    question: &str,
+    vision: &Vision,
+) -> std::result::Result<VisionOut, VisionError> {
+    if images.is_empty() {
+        return Err(VisionError::failed(
+            "no image provided to vision request".to_string(),
+        ));
+    }
     if vision.model.trim().is_empty() {
         return Err(VisionError::failed(
             "no vision model configured (vision.model / --model)".to_string(),
@@ -163,13 +179,31 @@ pub fn ask(
     }
     let key = vision.resolved_api_key();
     let started = Instant::now();
-    let prepared = prepare(image, question, vision)?;
+    let per_image_limit = (vision.max_request_bytes() / images.len() as u64).max(16 * 1024);
+    let mut prepared_list = Vec::with_capacity(images.len());
+    for img in images {
+        prepared_list.push(prepare(img, question, vision, per_image_limit)?);
+    }
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(vision.timeout_seconds)))
         // A local endpoint must not be able to bounce the upload elsewhere.
         .max_redirects(0)
         .build();
     let agent = ureq::Agent::new_with_config(config);
+
+    let mut user_content = Vec::with_capacity(1 + prepared_list.len());
+    user_content.push(serde_json::json!({ "type": "text", "text": question }));
+    for prepared in &prepared_list {
+        user_content.push(serde_json::json!({
+            "type": "image_url",
+            "image_url": {
+                "url": format!(
+                    "data:image/png;base64,{}",
+                    encode_base64(&prepared.png)
+                )
+            }
+        }));
+    }
 
     let mut body = serde_json::json!({
         "model": vision.model,
@@ -178,18 +212,7 @@ pub fn ask(
             { "role": "system", "content": SYSTEM_PROMPT },
             {
                 "role": "user",
-                "content": [
-                    { "type": "text", "text": question },
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": format!(
-                                "data:image/png;base64,{}",
-                                encode_base64(&prepared.png)
-                            )
-                        }
-                    }
-                ]
+                "content": user_content
             }
         ]
     });
@@ -325,6 +348,10 @@ pub fn ask(
         }
     };
 
+    let sent_width = prepared_list.iter().map(|p| p.width).max().unwrap_or(0);
+    let sent_height = prepared_list.iter().map(|p| p.height).max().unwrap_or(0);
+    let downscaled = prepared_list.iter().any(|p| p.downscaled);
+
     Ok(VisionOut {
         untrusted: true,
         enabled: true,
@@ -334,9 +361,9 @@ pub fn ask(
         question: question.to_string(),
         description: answer,
         duration_ms: started.elapsed().as_millis() as u64,
-        sent_width: prepared.width,
-        sent_height: prepared.height,
-        downscaled: prepared.downscaled,
+        sent_width,
+        sent_height,
+        downscaled,
         request_bytes,
         finish_reason,
         reasoning_tokens,
@@ -364,8 +391,8 @@ fn prepare(
     image: &DynamicImage,
     question: &str,
     vision: &Vision,
+    limit: u64,
 ) -> std::result::Result<Prepared, VisionError> {
-    let limit = vision.max_request_bytes();
     let max_dimension = vision.max_image_dimension.max(1);
     let oversized = image.width() > max_dimension || image.height() > max_dimension;
 

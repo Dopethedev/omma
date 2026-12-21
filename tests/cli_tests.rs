@@ -384,3 +384,36 @@ fn redactions_are_reported_in_text_mode() {
     let text = stdout_text(&output);
     assert!(text.contains("redactions: 1 box(es) hidden"), "{text}");
 }
+
+#[test]
+fn detail_standard_and_summary_presets_shrink_json_output() {
+    let image = fixture("text.png");
+    let full_out = run(&[&image, "--json"]);
+    let standard_out = run(&[&image, "--json", "--detail", "standard"]);
+    let summary_out = run(&[&image, "--json", "--compact"]);
+    assert_eq!(code(&full_out), 0, "{}", stderr_text(&full_out));
+    assert_eq!(code(&standard_out), 0, "{}", stderr_text(&standard_out));
+    assert_eq!(code(&summary_out), 0, "{}", stderr_text(&summary_out));
+
+    let full = json_of(&full_out);
+    let standard = json_of(&standard_out);
+    let summary = json_of(&summary_out);
+
+    // Full carries 64x36 cells; standard compresses via RLE; summary drops grid.
+    assert!(!full["grid"]["cells"].as_array().unwrap().is_empty());
+    assert!(standard["grid"]["cells"].as_array().unwrap().is_empty());
+    assert!(standard["grid"]["rle"].as_array().unwrap().len() == 36);
+    assert!(summary["grid"].is_null());
+    assert_eq!(summary["layout"]["grid"]["included"], false);
+    assert_eq!(summary["image"]["phash"].as_str().unwrap().len(), 16);
+
+    assert!(
+        summary_out.stdout.len() < full_out.stdout.len() / 4,
+        "summary JSON ({} bytes) should be much smaller than full ({} bytes)",
+        summary_out.stdout.len(),
+        full_out.stdout.len()
+    );
+    if ocr_available() {
+        assert!(summary["layout"]["spatial_text"].is_string());
+    }
+}

@@ -323,3 +323,98 @@ fn vision_diff_sends_side_by_side_composite_and_marks_untrusted() {
     let _ = std::fs::remove_file(p_b);
     let _ = std::fs::remove_file(p_a);
 }
+
+#[test]
+fn diff_reports_ssim_phash_distance_and_separate_vision_mode() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut chunk).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let header = String::from_utf8_lossy(&buf[..pos]);
+                let len = header
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= pos + 4 + len {
+                    break;
+                }
+            }
+        }
+        let raw = String::from_utf8_lossy(&buf).into_owned();
+        let body = serde_json::json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": { "content": "Two separate images compared." }
+            }]
+        })
+        .to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(resp.as_bytes()).expect("write");
+        raw
+    });
+
+    let config = write_config(&format!(
+        "[vision]\nenabled = true\nendpoint = \"http://{addr}/v1/chat/completions\"\nmodel = \"mock-vl\"\n"
+    ));
+    let before = RgbaImage::from_pixel(40, 40, Rgba([255, 255, 255, 255]));
+    let after = RgbaImage::from_pixel(40, 40, Rgba([0, 0, 255, 255]));
+    let p_b = write_png("sep-b.png", &before);
+    let p_a = write_png("sep-a.png", &after);
+
+    let out = run(&[
+        "diff",
+        p_b.to_str().unwrap(),
+        p_a.to_str().unwrap(),
+        "--config",
+        &config,
+        "--ask",
+        "What changed?",
+        "--vision-mode",
+        "separate",
+        "--json",
+        "--no-ocr",
+    ]);
+    assert_eq!(code(&out), 0, "{}", stderr_text(&out));
+    let json = json_of(&out);
+    assert!(json["pixel_diff"]["ssim"].as_f64().unwrap() < 0.9);
+    assert!(json["pixel_diff"]["phash_distance"].as_u64().is_some());
+    // Separate mode preserves the individual 40x40 dimensions instead of 84x40 composite.
+    assert_eq!(json["vision"]["sent_width"], 40);
+    assert_eq!(json["vision"]["sent_height"], 40);
+
+    let raw_req = handle.join().expect("server thread");
+    let (_, req_body) = raw_req.split_once("\r\n\r\n").expect("http body");
+    let parsed: Value = serde_json::from_str(req_body).expect("json body");
+    let content = parsed["messages"][1]["content"]
+        .as_array()
+        .expect("content");
+    assert_eq!(
+        content.len(),
+        3,
+        "separate mode must send 1 text + 2 image_url items"
+    );
+    assert_eq!(content[1]["type"], "image_url");
+    assert_eq!(content[2]["type"], "image_url");
+
+    let _ = std::fs::remove_file(config);
+    let _ = std::fs::remove_file(p_b);
+    let _ = std::fs::remove_file(p_a);
+}

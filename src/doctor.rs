@@ -47,13 +47,14 @@ pub fn render(config: &Config, config_path: Option<&Path>) -> String {
         None => out.push_str("ocr: tesseract not found (OCR will be skipped)\n"),
     }
     out.push_str(&format!(
-        "ocr configured: enabled={} languages={} timeout={}s upscale_small_crops={} (<{}px, {}x)\n",
+        "ocr configured: enabled={} languages={} timeout={}s upscale_small_crops={} (<{}px, {}x) auto_invert_dark={}\n",
         config.ocr.enabled,
         config.ocr.languages.join("+"),
         config.ocr.timeout_seconds,
         config.ocr.upscale_small_crops,
         config.ocr.small_crop_height,
-        config.ocr.upscale_factor
+        config.ocr.upscale_factor,
+        config.ocr.auto_invert_dark
     ));
 
     let vision_state = if config.vision.enabled {

@@ -32,7 +32,8 @@ new major value.
 | `ocr` | object \| null | text and structure, `null` when unavailable/disabled |
 | `colors` | object \| null | palette and statistics |
 | `grid` | object \| null | the spatial colour grid |
-| `layout` | object \| null | text regions and the grid bookkeeping |
+| `layout` | object \| null | text regions, 2D `spatial_text` canvas, deterministic `tables[]`, and grid bookkeeping |
+| `qr_codes` | array \| absent | decoded QR codes (`untrusted: true`, `data`, `bbox`, `version`), omitted when none found |
 | `vision` | object \| null | model description, only when asked |
 | `warnings` | array | `{ "code", "message" }`, always present |
 | `processing` | object | total and per-stage milliseconds |
@@ -42,8 +43,9 @@ new major value.
 `filename`, `format` (from content), `width`, `height`, `aspect_ratio` (4 dp),
 `color_type`, `has_alpha`, `pixel_count`, `file_size_bytes`,
 `animated` (`true`/`false` for GIF, `null` when the format's frame count is not
-detectable), `analyzed_width`, `analyzed_height`.
-EXIF orientation is not applied and therefore not reported.
+detectable), `analyzed_width`, `analyzed_height`, `phash` (64-bit dHash as 16
+hex chars), and optional `orientation` (2–8 when an EXIF orientation transform
+was applied during decode).
 
 `filename` is the basename of the input path, `stdin` for `omma -`, and `inline`
 when the MCP caller sent `image_base64`.
@@ -155,7 +157,7 @@ black image: `colors_no_opaque_samples` says so and `colors.sample.samples` is 0
 Uses the same `schema_version: "1.0"`, `tool`, `ImageMeta`, `RegionMeta`, `Bbox`, `VisionOut`, and `Warning` conventions:
 
 - Top-level keys: `schema_version`, `tool`, `before`, `after`, `region`, `before_redactions` (omitted when empty), `after_redactions` (omitted when empty), `identical`, `dimensions_match`, `pixel_diff`, `color_diff`, `ocr_diff`, `vision`, `warnings`, `processing`.
-- `pixel_diff`: `threshold`, `changed_pixels`, `total_pixels`, `changed_percentage`, `rmse`, and `changed_regions[]` (`id`, `position`, `bbox`, `changed_pixels`, `changed_percentage`, `before_avg_hex`, `after_avg_hex`, plus optional `before_text`/`after_text` when OCR ran).
+- `pixel_diff`: `threshold`, `changed_pixels`, `total_pixels`, `changed_percentage`, `rmse`, `ssim` (0.0–1.0 structural similarity), `phash_distance` (0–64 dHash Hamming distance), and `changed_regions[]` (`id`, `position`, `bbox`, `changed_pixels`, `changed_percentage`, `before_avg_hex`, `after_avg_hex`, plus optional `before_text`/`after_text` when OCR ran).
 - `color_diff`: `before_average_hex`, `after_average_hex`, `brightness_delta`, `saturation_delta`, `grid_width`, `grid_height`, `grid_cells_changed`, `grid_changed_percentage`.
 - `ocr_diff`: `null` when disabled or unavailable, else `{ available, untrusted: true, before_text, after_text, text_changed, before_confidence, after_confidence, added_lines, removed_lines, changed_blocks }`. Each `changed_blocks[]` entry has `status` (`"added"`, `"removed"`, `"modified"`, or `"moved"`), `position`, `bbox`, `before_text`, and `after_text`.
 - `processing`: `duration_ms` and `stages`: `decode`, `pixel_diff`, `colors`, `ocr`, `vision`.

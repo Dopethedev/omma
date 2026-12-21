@@ -251,3 +251,28 @@ fn non_executable_file_in_path_does_not_shadow_tesseract() {
         );
     }
 }
+
+#[test]
+fn dark_mode_text_is_readable_with_auto_inversion() {
+    if !ocr_available() {
+        eprintln!("skipping: tesseract is not installed");
+        return;
+    }
+    let mut img = image::open(fixture("text.png")).expect("open fixture");
+    img.invert();
+    let dark_path = temp_path("dark-mode-text.png");
+    img.save(&dark_path).expect("save dark mode fixture");
+
+    let output = run(&[&dark_path.to_string_lossy(), "--json"]);
+    let _ = std::fs::remove_file(&dark_path);
+    assert_eq!(code(&output), 0, "{}", stderr_text(&output));
+    let json = json_of(&output);
+    let text = json["ocr"]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_lowercase();
+    assert!(
+        text.contains("omma") && text.contains("line"),
+        "expected dark-mode OCR to read inverted text, got {text:?}"
+    );
+}

@@ -660,3 +660,27 @@ fn mcp_respects_config_subsystem_defaults_and_annotations() {
 
     let _ = std::fs::remove_file(config);
 }
+
+#[test]
+fn mcp_supports_detail_presets_and_reports_extractors() {
+    let mut session = Session::start(&[]);
+    session.initialize();
+
+    let caps = session.call(2, "omma_capabilities", json!({}));
+    let caps_json = content_json(&caps);
+    assert_eq!(caps_json["extractors"]["qr_codes"], true);
+    assert_eq!(caps_json["extractors"]["exif_auto_orient"], true);
+    assert_eq!(caps_json["extractors"]["spatial_text"], true);
+    assert_eq!(caps_json["extractors"]["tables"], true);
+
+    let summary = session.call(
+        3,
+        "analyze_image",
+        json!({ "image_path": fixture("text.png"), "detail": "summary" }),
+    );
+    assert_eq!(summary["result"]["isError"], false, "{summary}");
+    let report = content_json(&summary);
+    assert!(report["grid"].is_null());
+    assert_eq!(report["layout"]["grid"]["included"], false);
+    assert_eq!(report["image"]["phash"].as_str().unwrap().len(), 16);
+}

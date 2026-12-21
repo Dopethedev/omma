@@ -7,12 +7,13 @@
 //! plus the Luhn check that tells a real card number from a random digit run.
 //! Every match is reported back, so a caller can see what was hidden and where.
 
+use crate::config::Redaction;
 use crate::report::{Bbox, Line, Word};
 
 /// One detected region, in the coordinates of the analyzed image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
-    /// What matched: `card`, `email` or `phone`.
+    /// What matched: `card`, `email`, `phone`, `secret`, `ssn`, or `custom`.
     pub label: &'static str,
     pub x: u32,
     pub y: u32,
@@ -23,13 +24,30 @@ pub struct Candidate {
 /// Padding around a word box, in pixels, so the glyph edges are covered too.
 const PAD: u32 = 8;
 
+/// Scan recognized words and lines with default redaction settings.
+pub fn find(words: &[Word], lines: &[Line], image_width: u32, image_height: u32) -> Vec<Candidate> {
+    find_with_config(
+        words,
+        lines,
+        image_width,
+        image_height,
+        &Redaction::default(),
+    )
+}
+
 /// Scan recognized words and lines, and return the boxes to paint out.
 ///
 /// Words are matched individually and across contiguous word spans within each
-/// line so spaced card numbers (`4111 1111 1111 1111`) and spaced phone numbers
-/// (`+44 20 7946 0958`) are caught without conflating unrelated digits elsewhere
-/// on the same line (such as expiry dates) or erasing adjacent columns.
-pub fn find(words: &[Word], lines: &[Line], image_width: u32, image_height: u32) -> Vec<Candidate> {
+/// line so spaced card numbers (`4111 1111 1111 1111`), spaced phone numbers
+/// (`+44 20 7946 0958`), and `Bearer <token>` headers are caught without
+/// conflating unrelated digits elsewhere on the same line or erasing adjacent columns.
+pub fn find_with_config(
+    words: &[Word],
+    lines: &[Line],
+    image_width: u32,
+    image_height: u32,
+    redaction: &Redaction,
+) -> Vec<Candidate> {
     let mut found: Vec<Candidate> = Vec::new();
 
     // Group words by their (block, paragraph, line) preserving reading order.
@@ -97,13 +115,38 @@ pub fn find(words: &[Word], lines: &[Line], image_width: u32, image_height: u32)
             }
         }
 
-        // 2. Remaining individual words (single-token cards, emails, phones).
+        // 1b. Two-word `Bearer <token>` spans when secret detection is active.
+        if redaction.detect_secrets && n >= 2 {
+            for idx in 0..n - 1 {
+                if covered[idx] || covered[idx + 1] {
+                    continue;
+                }
+                let head = trim_wrapper(group[idx].text.trim());
+                let token = trim_wrapper(group[idx + 1].text.trim());
+                if head.eq_ignore_ascii_case("bearer")
+                    && token.len() >= 16
+                    && token.chars().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '=' | '+')
+                    })
+                {
+                    if let Some(candidate) =
+                        clip(&group[idx + 1].bbox, "secret", image_width, image_height)
+                    {
+                        push_dedup(&mut found, candidate);
+                    }
+                    covered[idx + 1] = true;
+                }
+            }
+        }
+
+        // 2. Remaining individual words (single-token cards, emails, phones,
+        //    secrets, SSNs, and custom prefixes).
         for (idx, word) in group.iter().enumerate() {
             if covered[idx] {
                 continue;
             }
             let text = word.text.trim();
-            if let Some(label) = classify(text)
+            if let Some(label) = classify_with_config(text, redaction)
                 && let Some(candidate) = clip(&word.bbox, label, image_width, image_height)
             {
                 push_dedup(&mut found, candidate);
@@ -119,7 +162,7 @@ pub fn find(words: &[Word], lines: &[Line], image_width: u32, image_height: u32)
             if text.is_empty() {
                 continue;
             }
-            if let Some(label) = classify_line(text)
+            if let Some(label) = classify_line_with_config(text, redaction)
                 && let Some(candidate) = clip(&line.bbox, label, image_width, image_height)
             {
                 push_dedup(&mut found, candidate);
@@ -222,14 +265,16 @@ fn clip(bbox: &Bbox, label: &'static str, width: u32, height: u32) -> Option<Can
 }
 
 /// Match a whole line when word boxes are unavailable.
-fn classify_line(text: &str) -> Option<&'static str> {
+fn classify_line_with_config(text: &str, redaction: &Redaction) -> Option<&'static str> {
+    for token in text.split_whitespace() {
+        if let Some(label) = classify_with_config(token, redaction) {
+            return Some(label);
+        }
+    }
     for run in numeric_runs(text) {
         if classify_card(run) {
             return Some("card");
         }
-    }
-    if text.split_whitespace().any(|w| is_email(trim_wrapper(w))) {
-        return Some("email");
     }
     for run in numeric_runs(text) {
         if classify_phone(run) {
@@ -307,19 +352,118 @@ fn classify_phone(text: &str) -> bool {
     is_phone(trimmed, &digits, digit_ratio)
 }
 
+#[cfg(test)]
 fn classify(text: &str) -> Option<&'static str> {
+    classify_with_config(text, &Redaction::default())
+}
+
+fn classify_with_config(text: &str, redaction: &Redaction) -> Option<&'static str> {
+    let trimmed = trim_wrapper(text);
+    // Custom operator prefixes take priority when configured.
+    if redaction
+        .custom_prefixes
+        .iter()
+        .any(|prefix| !prefix.is_empty() && trimmed.starts_with(prefix.as_str()))
+    {
+        return Some("custom");
+    }
+    if redaction.detect_secrets && is_secret(trimmed) {
+        return Some("secret");
+    }
     // A card number: 13 to 19 digits that pass Luhn. Checked first, because a
     // grouped card number also looks like a phone number.
     if classify_card(text) {
         return Some("card");
     }
-    if is_email(trim_wrapper(text)) {
+    if is_email(trimmed) {
         return Some("email");
+    }
+    if redaction.detect_ssn && is_ssn(trimmed) {
+        return Some("ssn");
     }
     if classify_phone(text) {
         return Some("phone");
     }
     None
+}
+
+/// Detect common developer secrets and API keys (high-precision prefixes + JWTs)
+/// often accidentally captured in terminal or IDE screenshots.
+fn is_secret(token: &str) -> bool {
+    // Strip optional `KEY=` assignment prefix (e.g. `OPENAI_API_KEY=sk-...`).
+    let candidate = token
+        .split_once('=')
+        .map(|(_, rhs)| trim_wrapper(rhs))
+        .unwrap_or(token);
+    if candidate.len() < 16 {
+        return false;
+    }
+    // AWS Access Key ID: AKIA / ASIA + 16 uppercase alphanumerics.
+    if (candidate.starts_with("AKIA") || candidate.starts_with("ASIA"))
+        && candidate.len() == 20
+        && candidate
+            .bytes()
+            .skip(4)
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return true;
+    }
+    // GitHub personal/OAuth/fine-grained tokens.
+    const GH_PREFIXES: &[&str] = &["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"];
+    if GH_PREFIXES.iter().any(|p| candidate.starts_with(p)) && candidate.len() >= 20 {
+        return true;
+    }
+    // OpenAI / Anthropic / Stripe / Slack / Google API keys.
+    const API_PREFIXES: &[&str] = &[
+        "sk-ant-", "sk-proj-", "sk-", "sk_live_", "pk_live_", "rk_live_", "xoxb-", "xoxp-",
+        "xoxa-", "AIza",
+    ];
+    if API_PREFIXES.iter().any(|p| candidate.starts_with(p))
+        && candidate.len() >= 24
+        && candidate
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return true;
+    }
+    // JSON Web Token: three base64url segments starting with `eyJ` (JSON `{`).
+    if candidate.starts_with("eyJ") {
+        let mut parts = candidate.split('.');
+        if let (Some(h), Some(p), Some(s), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+            && h.len() >= 10
+            && p.len() >= 10
+            && s.len() >= 10
+            && [h, p, s].iter().all(|seg| {
+                seg.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect US SSN shape `NNN-NN-NNNN`, rejecting impossible SSA area/group/serial numbers.
+fn is_ssn(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.len() != 11 || bytes[3] != b'-' || bytes[6] != b'-' {
+        return false;
+    }
+    let area = &token[0..3];
+    let group = &token[4..6];
+    let serial = &token[7..11];
+    if !area.bytes().all(|b| b.is_ascii_digit())
+        || !group.bytes().all(|b| b.is_ascii_digit())
+        || !serial.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let area_num: u16 = area.parse().unwrap_or(0);
+    let group_num: u16 = group.parse().unwrap_or(0);
+    let serial_num: u16 = serial.parse().unwrap_or(0);
+    area_num != 0 && area_num != 666 && area_num < 900 && group_num != 0 && serial_num != 0
 }
 
 fn is_email(text: &str) -> bool {
@@ -510,5 +654,48 @@ mod tests {
         assert_eq!(found.len(), 2, "both columns must stay redacted: {found:?}");
         assert!(found.iter().any(|c| c.label == "phone"));
         assert!(found.iter().any(|c| c.label == "email"));
+    }
+
+    #[test]
+    fn developer_secrets_ssns_bearer_tokens_and_custom_prefixes_are_detected() {
+        assert_eq!(classify("AKIAIOSFODNN7EXAMPLE"), Some("secret"));
+        assert_eq!(
+            classify("ghp_1234567890abcdefghijklmnopqrstuvwxyz"),
+            Some("secret")
+        );
+        assert_eq!(
+            classify("OPENAI_API_KEY=sk-proj-1234567890abcdefghijklmnop"),
+            Some("secret")
+        );
+        assert_eq!(
+            classify(
+                "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+            ),
+            Some("secret")
+        );
+        assert_eq!(classify("123-45-6789"), Some("ssn"));
+        assert!(!is_ssn("000-45-6789"));
+        assert!(!is_ssn("666-45-6789"));
+        assert!(!is_ssn("900-45-6789"));
+
+        // Two-word Bearer token span.
+        let words = vec![
+            word_at("Authorization:", 10, 20, 90, 1, 1),
+            word_at("Bearer", 105, 20, 50, 1, 1),
+            word_at("tok_live_abcdefghijklmnop1234", 160, 20, 180, 1, 1),
+        ];
+        let found = find(&words, &[], 500, 100);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].label, "secret");
+
+        // Custom operator prefix.
+        let custom_cfg = Redaction {
+            custom_prefixes: vec!["INTERNAL-".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_with_config("INTERNAL-99421", &custom_cfg),
+            Some("custom")
+        );
     }
 }

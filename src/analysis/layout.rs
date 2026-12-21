@@ -53,7 +53,13 @@ pub struct Outcome {
     pub warning: Option<Warning>,
 }
 
-pub fn analyze(ocr: Option<&crate::report::Ocr>, grid_included: bool, config: &Config) -> Outcome {
+pub fn analyze(
+    ocr: Option<&crate::report::Ocr>,
+    image_width: u32,
+    image_height: u32,
+    grid_included: bool,
+    config: &Config,
+) -> Outcome {
     let min_confidence = config.ocr.min_confidence;
     let mut regions = Vec::new();
     let mut skipped = 0usize;
@@ -79,6 +85,23 @@ pub fn analyze(ocr: Option<&crate::report::Ocr>, grid_included: bool, config: &C
         }
     }
 
+    // Only build spatial text canvas and deterministic tables when OCR looks
+    // credible (never turn texture noise on photos into fake ASCII layouts).
+    let credible_words: Vec<crate::report::Word> = ocr
+        .filter(|o| o.confidence.is_some_and(|c| c >= min_confidence))
+        .map(|o| {
+            o.words
+                .iter()
+                .filter(|w| w.confidence >= min_confidence)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let spatial_text =
+        crate::analysis::spatial::render_spatial_text(&credible_words, image_width, image_height);
+    let tables =
+        crate::analysis::spatial::extract_tables(&credible_words, image_width, image_height);
+
     let warning = (skipped > 0).then(|| Warning {
         code: "layout_low_confidence_blocks",
         message: format!(
@@ -96,6 +119,8 @@ pub fn analyze(ocr: Option<&crate::report::Ocr>, grid_included: bool, config: &C
                 height: config.colors.grid_height,
                 included: grid_included,
             },
+            spatial_text,
+            tables,
         },
         warning,
     }

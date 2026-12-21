@@ -3,6 +3,7 @@
 
 [general]
 default_format = "text"
+default_detail = "full"       # full | standard | summary
 max_file_size_mb = 32
 max_pixels = 40000000
 max_dimension = 16384
@@ -16,6 +17,7 @@ upscale_small_crops = true
 small_crop_height = 120
 upscale_factor = 4
 min_confidence = 40.0
+auto_invert_dark = true       # retry dark-mode screenshots inverted if confidence is low
 
 [colors]
 enabled = true
@@ -46,6 +48,13 @@ max_request_mb = 6
 # api_key_env = "ZAI_API_KEY"
 # Optional provider thinking budget: none|minimal|low|medium|high|max.
 # reasoning_effort = "max"
+# How `omma diff` / `compare_images` uploads images: side_by_side | separate
+diff_mode = "side_by_side"
+
+[redaction]
+detect_secrets = true
+detect_ssn = true
+custom_prefixes = []
 
 # Restrict which paths the MCP server may read. Empty means any path this
 # process can read — fine for a single-user desktop, wrong for anything shared.

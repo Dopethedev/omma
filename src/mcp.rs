@@ -44,7 +44,8 @@ const ANALYZE_SCHEMA: &str = r#"{
     "max_colors": { "type": "integer", "minimum": 1, "maximum": 64, "description": "Number of dominant colours." },
     "region": { "type": "string", "description": "Crop to analyze: X,Y,W,H in source pixels." },
     "redact": { "type": "array", "items": { "type": "string" }, "description": "Hide these rectangles before analysis: X,Y,W,H each, in source pixels (or the crop's pixels when region is set). Redacted areas are absent from OCR, colours, layout and the vision upload." },
-    "redact_auto": { "type": "boolean", "description": "Detect card numbers, email addresses and phone numbers locally and hide them the same way. Every detected area is reported in redactions[] with its source." }
+    "redact_auto": { "type": "boolean", "description": "Detect card numbers, email addresses, phone numbers, SSNs and API secrets locally and hide them the same way. Every detected area is reported in redactions[] with its source." },
+    "detail": { "type": "string", "enum": ["full", "standard", "summary"], "description": "Response verbosity: full (default, complete word boxes and 64x36 grid), standard (RLE colour grid, omits word boxes), or summary (token-budgeted agent view with spatial_text and tables)." }
   },
   "required": [],
   "oneOf": [{ "required": ["image_path"] }, { "required": ["image_base64"] }],
@@ -85,7 +86,8 @@ const COMPARE_SCHEMA: &str = r#"{
     "language": { "type": "string", "description": "OCR language(s), e.g. \"eng\" or \"eng+deu\"." },
     "region": { "type": "string", "description": "Crop to compare: X,Y,W,H in source pixels." },
     "redact": { "type": "array", "items": { "type": "string" }, "description": "Hide these rectangles in both images before comparing: X,Y,W,H each." },
-    "redact_auto": { "type": "boolean", "description": "Detect card numbers, email addresses and phone numbers locally and hide them in both images before comparing." }
+    "redact_auto": { "type": "boolean", "description": "Detect card numbers, email addresses, phone numbers, SSNs and API secrets locally and hide them in both images before comparing." },
+    "vision_mode": { "type": "string", "enum": ["side_by_side", "separate"], "description": "How to send images to the vision model: side_by_side (one composite) or separate (two full-resolution image_url blocks)." }
   },
   "required": [],
   "allOf": [
@@ -152,6 +154,8 @@ struct AnalyzeParams {
 
     #[serde(default)]
     redact_auto: bool,
+    #[serde(default)]
+    detail: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -185,6 +189,8 @@ struct CompareParams {
     redact: Vec<String>,
     #[serde(default)]
     redact_auto: bool,
+    #[serde(default)]
+    vision_mode: Option<String>,
 }
 
 impl ServerHandler for OmmaServer {
@@ -318,6 +324,18 @@ impl OmmaServer {
             return Ok(tool_error(err.to_string()));
         }
 
+        let detail = match params.detail.as_deref() {
+            Some(raw) => match crate::config::Detail::parse(raw) {
+                Some(d) => d,
+                None => {
+                    return Ok(tool_error(format!(
+                        "unknown detail {raw:?}; expected full, standard or summary"
+                    )));
+                }
+            },
+            None => config.general.default_detail,
+        };
+
         let options = analysis::Options {
             colors: params.colors.unwrap_or(config.colors.enabled),
             ocr: params.ocr.unwrap_or(config.ocr.enabled),
@@ -329,6 +347,7 @@ impl OmmaServer {
             redact: params.redact.clone(),
             allowed_directories: config.mcp.allowed_directories.clone(),
             declared_mime: params.mime_type.clone(),
+            detail,
         };
 
         let source = match resolve_source(
@@ -421,6 +440,18 @@ impl OmmaServer {
             Err(err) => return Ok(err),
         };
 
+        let vision_mode = match params.vision_mode.as_deref() {
+            Some(raw) => match crate::config::VisionDiffMode::parse(raw) {
+                Some(m) => Some(m),
+                None => {
+                    return Ok(tool_error(format!(
+                        "unknown vision_mode {raw:?}; expected side_by_side or separate"
+                    )));
+                }
+            },
+            None => None,
+        };
+
         let options = DiffOptions {
             ocr: params.ocr.unwrap_or(config.ocr.enabled),
             threshold: params.threshold.unwrap_or(diff::DEFAULT_THRESHOLD),
@@ -430,6 +461,7 @@ impl OmmaServer {
             redact_auto: params.redact_auto,
             allowed_directories: config.mcp.allowed_directories.clone(),
             diff_image: None,
+            vision_mode,
         };
         let before_mime = params.before_mime_type;
         let after_mime = params.after_mime_type;
@@ -469,6 +501,15 @@ fn build_capabilities(config: &Config) -> serde_json::Value {
             "version": backend.as_ref().and_then(|b| b.version.clone()),
             "languages": backend.as_ref().map(|b| b.languages.clone()).unwrap_or_default(),
             "configured_languages": config.ocr.languages,
+            "auto_invert_dark": config.ocr.auto_invert_dark,
+        },
+        "extractors": {
+            "exif_auto_orient": true,
+            "qr_codes": true,
+            "spatial_text": true,
+            "tables": true,
+            "perceptual_diff": ["ssim", "dhash"],
+            "detail_levels": ["full", "standard", "summary"],
         },
         "colors": {
             "enabled": config.colors.enabled,

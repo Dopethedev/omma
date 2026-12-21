@@ -19,6 +19,8 @@ pub struct Decoded {
     pub file_size: u64,
     /// Frame count is only readable for GIF; `None` means not detectable.
     pub animated: Option<bool>,
+    /// EXIF orientation applied during decode (2..=8), if any.
+    pub orientation: Option<u16>,
     pub source_width: u32,
     pub source_height: u32,
     pub region: Option<RegionMeta>,
@@ -161,9 +163,12 @@ pub fn decode(source: &str, bytes: Vec<u8>, file_size: u64, config: &Config) -> 
         .ok_or_else(|| Error::UnsupportedFormat("unrecognized image content".to_string()))?;
 
     reader.limits(limits);
-    let image = reader
+    let raw_image = reader
         .decode()
         .map_err(|err| map_decode_error(err, config, &bytes))?;
+
+    let detected_orientation = crate::exif::detect_orientation(&bytes, format);
+    let (image, orientation) = crate::exif::apply_orientation(raw_image, detected_orientation);
 
     let (width, height) = (image.width(), image.height());
     if width == 0 || height == 0 {
@@ -190,6 +195,7 @@ pub fn decode(source: &str, bytes: Vec<u8>, file_size: u64, config: &Config) -> 
         format,
         file_size,
         animated,
+        orientation,
         source_width: width,
         source_height: height,
         region: None,

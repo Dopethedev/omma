@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
-use crate::config::{Config, OutputFormat};
+use crate::config::{Config, Detail, OutputFormat, VisionDiffMode};
 use crate::error::{Error, Result};
 
 pub const DEFAULT_QUESTION: &str = "Describe this image.";
@@ -89,6 +89,14 @@ pub struct AnalyzeArgs {
     /// Pretty-print JSON.
     #[arg(long)]
     pub pretty: bool,
+
+    /// Report verbosity: full (default), standard (RLE grid, no word boxes), or summary.
+    #[arg(long, value_name = "LEVEL")]
+    pub detail: Option<String>,
+
+    /// Token-budgeted summary view (alias for --detail summary).
+    #[arg(long)]
+    pub compact: bool,
 
     /// Analyze only this crop: X,Y,W,H in source-image pixels.
     #[arg(long, value_name = "X,Y,W,H")]
@@ -204,6 +212,10 @@ pub struct DiffArgs {
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
 
+    /// How to send images to the vision endpoint: side-by-side (default) or separate.
+    #[arg(long = "vision-mode", value_name = "MODE")]
+    pub vision_mode: Option<String>,
+
     /// OCR language(s), repeatable or comma separated (default: eng).
     #[arg(long, value_name = "LANG", value_delimiter = ',')]
     pub language: Vec<String>,
@@ -254,6 +266,17 @@ impl DiffArgs {
     pub fn languages(&self) -> Option<Vec<String>> {
         parse_languages(&self.language)
     }
+
+    pub fn vision_mode(&self) -> Result<Option<VisionDiffMode>> {
+        match self.vision_mode.as_deref() {
+            Some(raw) => VisionDiffMode::parse(raw).map(Some).ok_or_else(|| {
+                Error::Usage(format!(
+                    "unknown --vision-mode {raw:?}; expected side-by-side or separate"
+                ))
+            }),
+            None => Ok(None),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -268,6 +291,28 @@ pub struct Selection {
 impl AnalyzeArgs {
     pub fn format(&self, default: OutputFormat) -> Result<OutputFormat> {
         parse_format(self.json, self.format.as_deref(), default)
+    }
+
+    pub fn detail(&self, default: Detail) -> Result<Detail> {
+        let named = match self.detail.as_deref() {
+            Some(raw) => Some(Detail::parse(raw).ok_or_else(|| {
+                Error::Usage(format!(
+                    "unknown --detail {raw:?}; expected full, standard or summary"
+                ))
+            })?),
+            None => None,
+        };
+        if self.compact {
+            if let Some(level) = named
+                && level != Detail::Summary
+            {
+                return Err(Error::Usage(
+                    "--compact and --detail contradict each other".to_string(),
+                ));
+            }
+            return Ok(Detail::Summary);
+        }
+        Ok(named.unwrap_or(default))
     }
 
     pub fn selection(&self, config: &Config) -> Result<Selection> {

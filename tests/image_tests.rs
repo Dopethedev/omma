@@ -202,3 +202,52 @@ fn the_encoded_png_carries_no_metadata_chunks() {
         );
     }
 }
+
+#[test]
+fn exif_orientation_tag_rotates_jpeg_upright() {
+    // Encode a 40x20 JPEG, inject an APP1 EXIF Orientation=6 (90° CW) segment,
+    // and verify omma auto-orients it to 20x40 and reports orientation=6.
+    let img = image::RgbImage::from_pixel(40, 20, image::Rgb([180, 90, 40]));
+    let mut raw_jpeg = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut raw_jpeg, image::ImageFormat::Jpeg)
+        .expect("encode jpeg");
+    let raw = raw_jpeg.into_inner();
+    assert_eq!(&raw[0..2], &[0xFF, 0xD8]);
+
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"II");
+    tiff.extend_from_slice(&42u16.to_le_bytes());
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+    tiff.extend_from_slice(&1u16.to_le_bytes());
+    tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+    tiff.extend_from_slice(&3u16.to_le_bytes());
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&6u16.to_le_bytes());
+    tiff.extend_from_slice(&0u16.to_le_bytes());
+
+    let mut oriented_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+    let seg_len = (2 + 6 + tiff.len()) as u16;
+    oriented_jpeg.extend_from_slice(&seg_len.to_be_bytes());
+    oriented_jpeg.extend_from_slice(b"Exif\0\0");
+    oriented_jpeg.extend_from_slice(&tiff);
+    oriented_jpeg.extend_from_slice(&raw[2..]);
+
+    let path = temp_path("exif-rotated.jpg");
+    std::fs::write(&path, &oriented_jpeg).expect("write jpeg");
+    let json = analyze(&path.to_string_lossy(), &["--no-ocr"]);
+    assert_eq!(json["image"]["width"], 20);
+    assert_eq!(json["image"]["height"], 40);
+    assert_eq!(json["image"]["orientation"], 6);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn qr_code_is_decoded_and_marked_untrusted() {
+    let json = analyze(&fixture("qr.png"), &["--no-ocr"]);
+    let codes = json["qr_codes"].as_array().expect("qr_codes array");
+    assert_eq!(codes.len(), 1);
+    assert_eq!(codes[0]["untrusted"], true);
+    assert_eq!(codes[0]["data"], "https://omma.dev");
+    assert!(codes[0]["bbox"]["width"].as_u64().unwrap() > 20);
+}

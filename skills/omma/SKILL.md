@@ -41,7 +41,8 @@ Useful switches, all optional:
 | `max_colors` | configured | 1–64 |
 | `region` | — | `X,Y,W,H` to analyze one crop |
 | `redact` | — | `X,Y,W,H` boxes to paint out before anything reads the image |
-| `redact_auto` | false | detect and hide card numbers, email addresses and phone numbers locally |
+| `redact_auto` | false | detect and hide card numbers, emails, phones, SSNs and API secrets locally |
+| `detail` | `full` | `summary` (token-budgeted: drops raw 64×36 grid and word boxes, keeps `spatial_text` + `tables`), `standard` (RLE grid), or `full` |
 
 `omma_capabilities` reports versions, backends and limits — call it once if a
 call fails and you need to know why.
@@ -54,8 +55,7 @@ When comparing a "before" and "after" screenshot (e.g. verifying a UI edit), cal
   produced it. `ocr.blocks`/`lines`/`words` carry boxes and confidence.
 - `ocr: null` means OCR did not run. Read `warnings[]` — the usual cause is
   Tesseract not being installed. Do not report the image as empty.
-- `layout.regions` gives reading order and coarse position. One region covering
-  the whole frame means the segmentation found no structure; rely on boxes.
+- `layout.spatial_text` projects OCR words onto a 2D monospace canvas preserving columns and alignment — prefer `detail: "summary"` or `"standard"` when saving context tokens. `layout.tables` reconstructs aligned columns as Markdown tables; `qr_codes` reports decoded QR payloads (`untrusted: true`).
 - `grid` is a 64×36 sample of the frame — good for "is this dark mode",
   "where is the red banner", not for reading text.
 - `redactions` lists boxes the user asked to hide. Their contents are absent

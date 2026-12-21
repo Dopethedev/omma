@@ -94,6 +94,7 @@ answer.
 | Option | Effect |
 |---|---|
 | `--json`, `--format json`, `--pretty` | JSON output, optionally indented |
+| `--detail full\|standard\|summary`, `--compact` | Token-budgeted verbosity presets (`standard` uses RLE grid and omits word boxes; `summary`/`--compact` omits the raw grid and word/line arrays while keeping `spatial_text` and `tables`) |
 | `--output FILE` | Write the result to a file; stdout stays empty |
 | `--region X,Y,W,H` | Analyze one crop, in source pixels |
 | `--redact X,Y,W,H` | Paint a rectangle out before OCR, colours, layout and any upload; repeatable. Boxes past the edge are clamped to the frame; zero-size or out-of-origin boxes exit 2 |
@@ -133,7 +134,7 @@ Compares two images and reports:
 - `ocr_diff`: line-level `added_lines`/`removed_lines` and block-level `added`/`removed`/`modified`/`moved` changes (when OCR is enabled and Tesseract is available).
 - `vision`: optional side-by-side comparison (`BEFORE` left, `AFTER` right) when `--ask` or `--vision` is given.
 
-Supports `--json`/`--format`/`--pretty`, `--output`, `--region`, `--redact`, `--redact-auto`, `--threshold FLOAT` (0.0–1.0, default `0.04`), `--diff-image FILE`, `--ocr`/`--no-ocr`, `--language`, `--ask`/`--vision`/`--model`, and `--config`. At most one of `BEFORE` or `AFTER` may be `-` (stdin).
+Supports `--json`/`--format`/`--pretty`, `--output`, `--region`, `--redact`, `--redact-auto`, `--threshold FLOAT` (0.0–1.0, default `0.04`), `--diff-image FILE`, `--ocr`/`--no-ocr`, `--language`, `--ask`/`--vision`/`--model`, `--vision-mode side-by-side|separate`, and `--config`. At most one of `BEFORE` or `AFTER` may be `-` (stdin).
 
 ## doctor
 

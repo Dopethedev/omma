@@ -3,10 +3,13 @@
 pub mod colors;
 pub mod layout;
 pub mod ocr;
+pub mod perceptual;
+pub mod qr;
+pub mod spatial;
 
 use std::time::Instant;
 
-use crate::config::Config;
+use crate::config::{Config, Detail};
 use crate::error::{Error, Result};
 use crate::input::{self, Decoded};
 use crate::report::{
@@ -34,6 +37,9 @@ pub struct Options {
     pub allowed_directories: Vec<std::path::PathBuf>,
     /// Media type declared by an inline caller; the bytes still decide the format.
     pub declared_mime: Option<String>,
+    /// Output verbosity preset: `full` (default), `standard` (RLE grid, no word
+    /// boxes), or `summary` (token-budgeted agent view).
+    pub detail: Detail,
 }
 
 impl Default for Options {
@@ -49,6 +55,7 @@ impl Default for Options {
             redact_auto: false,
             allowed_directories: Vec::new(),
             declared_mime: None,
+            detail: Detail::Full,
         }
     }
 }
@@ -177,7 +184,13 @@ pub(crate) fn prepare_bytes(
                         .to_string(),
                 )
             })?;
-        for candidate in crate::auto_redact::find(&ocr.words, &ocr.lines, width, height) {
+        for candidate in crate::auto_redact::find_with_config(
+            &ocr.words,
+            &ocr.lines,
+            width,
+            height,
+            &config.redaction,
+        ) {
             specs.push(format!(
                 "{},{},{},{}",
                 candidate.x, candidate.y, candidate.width, candidate.height
@@ -220,6 +233,8 @@ pub(crate) fn prepare_bytes(
         animated: decoded.animated,
         analyzed_width: width,
         analyzed_height: height,
+        phash: perceptual::dhash(&decoded.image),
+        orientation: decoded.orientation,
     };
 
     Ok(PreparedInput {
@@ -288,7 +303,13 @@ fn run_bytes(
 
     let layout_out = if options.layout {
         let started = Instant::now();
-        let outcome = layout::analyze(ocr_for_layout.as_ref(), options.colors, config);
+        let outcome = layout::analyze(
+            ocr_for_layout.as_ref(),
+            decoded.width(),
+            decoded.height(),
+            options.colors,
+            config,
+        );
         stages.layout = started.elapsed().as_millis() as u64;
         if let Some(warning) = outcome.warning {
             warnings.push(warning);
@@ -305,6 +326,7 @@ fn run_bytes(
     };
 
     let ocr_out = if options.ocr { ocr_for_layout } else { None };
+    let qr_codes = qr::detect(&decoded.image);
 
     let vision_out = match &options.ask {
         Some(question) => {
@@ -336,7 +358,7 @@ fn run_bytes(
         None => (None, None),
     };
 
-    Ok(Report {
+    let mut report = Report {
         schema_version: SCHEMA_VERSION,
         tool: Tool {
             name: "omma",
@@ -349,13 +371,46 @@ fn run_bytes(
         colors: colors_out,
         grid: grid_out,
         layout: layout_out,
+        qr_codes,
         vision: vision_out,
         warnings,
         processing: Processing {
             duration_ms: started.elapsed().as_millis() as u64,
             stages,
         },
-    })
+    };
+    apply_detail(&mut report, options.detail);
+    Ok(report)
+}
+
+/// Apply token-budgeted detail presets to a completed report while keeping
+/// `schema_version: "1.0"` keys intact.
+fn apply_detail(report: &mut Report, detail: Detail) {
+    match detail {
+        Detail::Full => {}
+        Detail::Standard => {
+            if let Some(ocr) = &mut report.ocr {
+                ocr.words.clear();
+                ocr.paragraphs.clear();
+            }
+            if let Some(grid) = &mut report.grid {
+                grid.rle = Some(spatial::encode_rle_grid(&grid.cells));
+                grid.cells.clear();
+            }
+        }
+        Detail::Summary => {
+            if let Some(ocr) = &mut report.ocr {
+                ocr.words.clear();
+                ocr.lines.clear();
+                ocr.paragraphs.clear();
+                ocr.blocks.clear();
+            }
+            report.grid = None;
+            if let Some(layout) = &mut report.layout {
+                layout.grid.included = false;
+            }
+        }
+    }
 }
 
 fn color_type_name(color: image::ColorType) -> String {

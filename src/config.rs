@@ -21,6 +21,7 @@ pub struct Config {
     pub colors: Colors,
     pub layout: Layout,
     pub vision: Vision,
+    pub redaction: Redaction,
     pub mcp: Mcp,
     pub logging: Logging,
 }
@@ -29,10 +30,49 @@ pub struct Config {
 #[serde(default, deny_unknown_fields)]
 pub struct General {
     pub default_format: OutputFormat,
+    pub default_detail: Detail,
     pub max_file_size_mb: u64,
     pub max_pixels: u64,
     pub max_dimension: u32,
     pub max_alloc_mb: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Detail {
+    #[default]
+    Full,
+    Standard,
+    Summary,
+}
+
+impl Detail {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "full" => Some(Detail::Full),
+            "standard" => Some(Detail::Standard),
+            "summary" | "compact" => Some(Detail::Summary),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisionDiffMode {
+    #[default]
+    SideBySide,
+    Separate,
+}
+
+impl VisionDiffMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "side_by_side" | "side-by-side" | "composite" => Some(VisionDiffMode::SideBySide),
+            "separate" | "multi" | "multi-image" => Some(VisionDiffMode::Separate),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +105,9 @@ pub struct Ocr {
     /// blocks are not promoted to layout regions. Measurements are never
     /// discarded — only flagged.
     pub min_confidence: f64,
+    /// When true, dark-background images with low initial OCR confidence also
+    /// try an inverted greyscale pass (dramatically improving dark-mode UIs).
+    pub auto_invert_dark: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -104,6 +147,32 @@ pub struct Vision {
     pub max_image_dimension: u32,
     /// Ceiling for the encoded PNG sent to the model.
     pub max_request_mb: u64,
+    /// How `omma diff` / `compare_images` sends images to the vision endpoint:
+    /// `side_by_side` (one stitched image) or `separate` (two full-resolution
+    /// `image_url` entries).
+    pub diff_mode: VisionDiffMode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Redaction {
+    /// Detect developer secrets / API keys (AWS, GitHub, Stripe/OpenAI, Slack,
+    /// Google API keys, JWTs, Bearer tokens) during `--redact-auto`.
+    pub detect_secrets: bool,
+    /// Detect US SSN-shaped tokens (`NNN-NN-NNNN`) during `--redact-auto`.
+    pub detect_ssn: bool,
+    /// Custom case-sensitive token prefixes or literals to hide during `--redact-auto`.
+    pub custom_prefixes: Vec<String>,
+}
+
+impl Default for Redaction {
+    fn default() -> Self {
+        Redaction {
+            detect_secrets: true,
+            detect_ssn: true,
+            custom_prefixes: Vec::new(),
+        }
+    }
 }
 
 impl Vision {
@@ -171,6 +240,7 @@ impl Default for General {
     fn default() -> Self {
         General {
             default_format: OutputFormat::Text,
+            default_detail: Detail::Full,
             max_file_size_mb: 32,
             max_pixels: 40_000_000,
             max_dimension: 16_384,
@@ -189,6 +259,7 @@ impl Default for Ocr {
             small_crop_height: 120,
             upscale_factor: 4,
             min_confidence: 40.0,
+            auto_invert_dark: true,
         }
     }
 }
@@ -225,6 +296,7 @@ impl Default for Vision {
             allow_remote: false,
             max_image_dimension: 1280,
             max_request_mb: 6,
+            diff_mode: VisionDiffMode::SideBySide,
         }
     }
 }
@@ -318,6 +390,12 @@ impl Config {
                     message: format!("expected text or json, got {raw:?}"),
                 })?;
         }
+        if let Some(raw) = env("OMMA_DETAIL") {
+            self.general.default_detail = Detail::parse(&raw).ok_or_else(|| Error::Config {
+                path: "OMMA_DETAIL".to_string(),
+                message: format!("expected full, standard or summary, got {raw:?}"),
+            })?;
+        }
         if let Some(raw) = env("OMMA_MAX_FILE_SIZE_MB") {
             self.general.max_file_size_mb = parse_env(&raw, "OMMA_MAX_FILE_SIZE_MB")?;
         }
@@ -341,6 +419,9 @@ impl Config {
         }
         if let Some(raw) = env("OMMA_OCR_MIN_CONFIDENCE") {
             self.ocr.min_confidence = parse_env(&raw, "OMMA_OCR_MIN_CONFIDENCE")?;
+        }
+        if let Some(raw) = env("OMMA_OCR_AUTO_INVERT") {
+            self.ocr.auto_invert_dark = parse_bool(&raw, "OMMA_OCR_AUTO_INVERT")?;
         }
         if let Some(raw) = env("OMMA_COLORS_ENABLED") {
             self.colors.enabled = parse_bool(&raw, "OMMA_COLORS_ENABLED")?;
@@ -389,6 +470,12 @@ impl Config {
         }
         if let Some(raw) = env("OMMA_VISION_MAX_REQUEST_MB") {
             self.vision.max_request_mb = parse_env(&raw, "OMMA_VISION_MAX_REQUEST_MB")?;
+        }
+        if let Some(raw) = env("OMMA_VISION_DIFF_MODE") {
+            self.vision.diff_mode = VisionDiffMode::parse(&raw).ok_or_else(|| Error::Config {
+                path: "OMMA_VISION_DIFF_MODE".to_string(),
+                message: format!("expected side-by-side or separate, got {raw:?}"),
+            })?;
         }
         if let Some(raw) = env("OMMA_LOG_LEVEL") {
             self.logging.level = raw;

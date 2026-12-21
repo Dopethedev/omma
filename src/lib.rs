@@ -9,6 +9,7 @@ pub mod config;
 pub mod diff;
 pub mod doctor;
 pub mod error;
+pub mod exif;
 pub mod input;
 pub mod mcp;
 pub mod output;

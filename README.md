@@ -70,15 +70,21 @@ What it extracts:
   blocks and reading order. Small crops are upscaled first; two page-segmentation
   passes run and the longer result wins.
 - **Image metadata** — format (from the bytes, not the extension), dimensions,
-  aspect ratio, colour type, alpha, pixel count, file size, animation.
+  aspect ratio, colour type, alpha, pixel count, file size, animation, EXIF
+  auto-orientation, and a 64-bit perceptual hash (`dHash`).
 - **Colour** — a quantized palette with percentages, average RGB, brightness,
-  saturation, and a **spatial colour grid** (64×36 hex cells by default) that
-  describes structure even when the image contains no text at all.
+  saturation, and a **spatial colour grid** (64×36 hex cells by default, or
+  compact RLE rows under `--detail standard`) that describes structure even when
+  the image contains no text at all.
 - **Layout** — text regions from Tesseract's own bounding boxes, each with a
-  nine-cell position label, its confidence and reading order. A block must look
-  like text (two or more alphanumeric characters, confidence at or above the
+  nine-cell position label, its confidence and reading order, plus a **2D
+  spatial text canvas** (`layout.spatial_text`) and deterministic **table
+  reconstruction** (`layout.tables` with Markdown pipe tables). A block must
+  look like text (two or more alphanumeric characters, confidence at or above the
   threshold) before it becomes a region, so photographs do not produce dozens of
   one-character "regions". No objects, buttons or icons are ever invented.
+- **QR codes** — pure-Rust QR code decoding (`qr_codes[]`, always marked
+  `untrusted: true`) with bounding boxes.
 - **Vision** — one question sent to an OpenAI-compatible server and answered as
   text: a local one (Ollama's `/v1`, llama.cpp, LM Studio, vLLM) or a hosted one
   (GLM-5.3-Flash through W&B Inference or Z.AI). Descriptions are marked
@@ -156,6 +162,8 @@ omma diff BEFORE AFTER        # compare two images (pixels, colours, OCR, option
 | `--json` | JSON output (alias for `--format json`) |
 | `--format text\|json` | Output format |
 | `--pretty` | Pretty-print JSON |
+| `--detail LEVEL` | Response verbosity: `full` (default), `standard` (RLE grid, no word boxes), `summary` |
+| `--compact` | Token-budgeted summary view (alias for `--detail summary`) |
 | `--region X,Y,W,H` | Analyze only this crop, in source-image pixels |
 | `--ocr` / `--no-ocr` | Run OCR only / skip OCR |
 | `--colors` | Run colour analysis only |
@@ -381,8 +389,9 @@ Stated plainly, because they matter more than the feature list:
   colour grid is the structural signal there.
 - **Colour percentages are estimates** from a 64×36 bicubic sample with 5-bit
   quantization, not physical measurements. The method is recorded in the report.
-- **EXIF orientation is not applied.** No EXIF parser is included, so pixels are
-  analyzed as stored.
+- **EXIF orientation is applied automatically** for JPEG, PNG, WebP and TIFF
+  (tags 2–8), and recorded in `image.orientation`; EXIF metadata itself is still
+  stripped before any vision upload.
 - **Animated images:** the first frame is analyzed. Frame count is detected for
   GIF only; there is no frame selection.
 - **OCR on photographs is not trustworthy.** Tesseract happily reads texture as
@@ -407,8 +416,8 @@ Stated plainly, because they matter more than the feature list:
   cells that straddle it, because the transparent side's RGB is averaged in. Fixing
   it would change every palette and grid value, so it is documented rather than
   silently changed.
-- Not implemented: PDF pages, video frames, batch/multi-image runs, QR/barcodes,
-  table or chart detection, extra OCR or vision providers.
+- Not implemented: PDF pages, video frames, batch/multi-image runs, 1D barcodes,
+  chart detection, extra OCR or vision providers.
 - **Platforms**: Ubuntu x86_64, macOS arm64 and Windows x86_64 are tested
   natively on every push. Linux aarch64, macOS x86_64, Windows ARM and the BSDs
   are untested and unclaimed.
